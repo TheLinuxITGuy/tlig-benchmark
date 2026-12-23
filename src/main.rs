@@ -31,6 +31,15 @@ fn main() {
     }
 }
 
+/// Ends quietly when the reader stops early, as in "tlig-benchmark --json | head".
+/// Called only right before printing: until then a closed pipe must not end the
+/// program, because the benchmark still has its test file to delete.
+fn quiet_pipe() {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -40,10 +49,12 @@ fn run() -> Result<(), String> {
         return Err(format!("unknown option {bad}\n\n{HELP}"));
     }
     if has("-h") || has("--help") {
+        quiet_pipe();
         print!("{HELP}");
         return Ok(());
     }
     if has("-V") || has("--version") {
+        quiet_pipe();
         println!("tlig-benchmark {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
@@ -55,14 +66,18 @@ fn run() -> Result<(), String> {
         let e = tlig::engine::Engine::start(Settings::load().interval_ms, true, || {});
         e.shared.start_recording()?;
         std::thread::sleep(std::time::Duration::from_secs_f64(s));
-        println!("{}", e.shared.stop_recording().ok_or("The recording stopped early. Is the disk full?")??.display());
+        let saved = e.shared.stop_recording().ok_or("The recording stopped early. Is the disk full?")??;
+        quiet_pipe();
+        println!("{}", saved.display());
         return Ok(());
     }
     if has("--json") {
         let mut s = tlig::linux::Sampler::new();
         s.sample(true);
         std::thread::sleep(std::time::Duration::from_millis(1000));
-        println!("{}", serde_json::to_string_pretty(&s.sample(true)).map_err(|e| e.to_string())?);
+        let now = serde_json::to_string_pretty(&s.sample(true)).map_err(|e| e.to_string())?;
+        quiet_pipe();
+        println!("{now}");
         return Ok(());
     }
     if has("--tray") {
@@ -94,6 +109,7 @@ fn bench(parts: Option<String>, folder: Option<String>, json: bool) -> Result<()
         eprintln!("Warning: development build, results are far too low.");
     }
     let r = bench::run(&o, &Default::default()).ok_or("cancelled")?;
+    quiet_pipe();
     if json {
         println!("{}", serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?);
         return Ok(());
