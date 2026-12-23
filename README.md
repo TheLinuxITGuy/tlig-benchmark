@@ -150,3 +150,12 @@ tlig-benchmark --json             print every reading once
 >[!NOTE]
 > - The fonts are Barlow, Chakra Petch and IBM Plex Mono, under the SIL Open Font License. The icons are Phosphor, under the MIT license.
 > - MIT licensed
+
+## Star history
+
+<a href="https://star-history.com/#TheLinuxITGuy/tlig-benchmark&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=TheLinuxITGuy/tlig-benchmark&type=Date&theme=dark">
+    <img alt="Star history chart for TLIG Benchmark" src="https://api.star-history.com/svg?repos=TheLinuxITGuy/tlig-benchmark&type=Date">
+  </picture>
+</a>
