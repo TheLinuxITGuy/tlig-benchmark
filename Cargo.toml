@@ -1,0 +1,54 @@
+[package]
+name = "tlig-benchmark"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A free system monitor, flight recorder and benchmark for Linux, written in Rust"
+license = "MIT"
+authors = ["The Linux IT Guy"]
+repository = "https://github.com/TheLinuxITGuy/tlig-benchmark"
+publish = false
+
+[lib]
+name = "tlig"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tlig-benchmark"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", features = ["persistence", "system_fonts"] }
+egui_extras = { version = "0.38", features = ["svg"] }
+egui-phosphor = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "tiff"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+flate2 = "1"
+sha2 = "0.11"
+wgpu = "30"
+pollster = "1"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+qrcode = { version = "0.15", default-features = false }
+ureq = "3"
+getrandom = "0.4"
+libc = "0.2"
+ksni = { version = "0.3", features = ["blocking"] }
+nvml-wrapper = "0.13"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# The benchmarks and meters are unusable unoptimised, even while developing.
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

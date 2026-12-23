@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Name=TLIG Benchmark
+GenericName=System Monitor
+Comment=Watch, record and benchmark this computer
+Exec=tlig-benchmark %f
+Icon=io.github.thelinuxitguy.TligBenchmark
+Terminal=false
+Categories=System;Monitor;
+Keywords=task;process;cpu;gpu;memory;temperature;benchmark;monitor;
+MimeType=application/x-tligtrace;
+StartupNotify=true
+Actions=popout;screensaver;
+
+[Desktop Action popout]
+Name=Popout window
+Exec=tlig-benchmark --popout
+
+[Desktop Action screensaver]
+Name=Screensaver
+Exec=tlig-benchmark --screensaver

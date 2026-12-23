@@ -1,0 +1,3 @@
+{ "format": 1, "id": "traces", "name": "Traces", "author": "The Linux IT Guy", "description": "Scrolling history graphs.",
+  "surfaces": { "window": "#0B0E13F2", "tile": "#0F141C", "border": "#24303F" },
+  "meters": { "style": "graph", "columns": 2, "height": 44, "showsGrid": true } }

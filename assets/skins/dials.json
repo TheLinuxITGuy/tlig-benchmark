@@ -1,0 +1,4 @@
+{ "format": 1, "id": "dials", "name": "Dials", "author": "The Linux IT Guy", "description": "Four round gauges.",
+  "surfaces": { "window": "#14161CF5", "tile": "#1E222BFF", "border": "#3A4152" },
+  "ink": { "primary": "#EEF1F7", "secondary": "#8E97AA", "cpu": "#5BE49B", "memory": "#C792EA", "gpu": "#6CB6FF", "thermal": "#FFB454", "disk": "#5BE49B", "network": "#6CB6FF", "power": "#FFE066" },
+  "meters": { "style": "gauge", "columns": 4, "majorTicks": 6 } }

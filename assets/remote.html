@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>TLIG Benchmark</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0e13;--card:#141922;--line:#263040;--ink:#eef2f8;--dim:#93a0b4}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px 32px;max-width:640px;margin:auto}
+h1{font-size:20px;margin:0 0 4px}
+#state{color:var(--dim);font-size:14px;margin:0 0 16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.wide{grid-column:1/-1}
+.k{color:var(--dim);font-size:13px}.v{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}.s{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.m{height:10px;border-radius:3px;margin:8px 0;background:repeating-linear-gradient(90deg,var(--c) 0 8px,transparent 8px 11px);opacity:.16}
+.w{position:relative}.w .f{position:absolute;inset:0;margin:0;opacity:1;clip-path:inset(0 calc(100% - var(--p)) 0 0)}
+#cores{display:flex;gap:3px;height:48px;align-items:flex-end;margin-top:8px}#cores i{flex:1;background:#4ade80;border-radius:2px;min-height:2px}
+canvas{width:100%;height:90px;display:block;margin-top:8px}
+table{width:100%;border-collapse:collapse;font-size:14px}td{padding:6px 0;border-top:1px solid var(--line)}td+td{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;padding-left:12px}
+input{width:100%;font:600 28px ui-monospace,monospace;letter-spacing:.25em;text-align:center;text-transform:uppercase;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+button{width:100%;font:600 17px system-ui;padding:14px;margin-top:12px;border:0;border-radius:12px;background:#4285f4;color:#fff}
+#msg{color:#ffb4a8;min-height:1.4em;margin:12px 0 0}
+[hidden]{display:none!important}
+</style>
+<h1>TLIG Benchmark</h1><p id="state" role="status">Connecting…</p>
+<form id="pair" class="card" hidden><label for="code">Type the code shown on the computer.</label><br><br><input id="code" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false"><button>Pair this phone</button><p id="msg" role="alert"></p></form>
+<main id="main" class="grid" hidden></main>
+<script>
+const $=i=>document.getElementById(i),hist=[],main=$('main');
+const B=b=>{if(b==null)return'—';let u=['B','KB','MB','GB','TB'],i=0;while(b>=1000&&i<4){b/=1024;i++}return b.toFixed(i>2?2:i>1?1:0)+' '+u[i]};
+const P=v=>v==null?'—':v.toFixed(1)+'%',R=v=>v==null?'—':B(v)+'/s';
+const card=(id,k,c,wide)=>{const d=document.createElement('div');d.className='card'+(wide?' wide':'');const add=(cl,t)=>{const e=document.createElement('div');e.className=cl;if(t)e.textContent=t;d.append(e);return e};add('k',k);d.v=add('v');if(c){const w=add('w');w.style.setProperty('--c',c);const m=document.createElement('div');m.className='m';const f=document.createElement('div');f.className='m f';w.append(m,f);d.f=w}d.s=add('s');main.append(d);return d};
+const C={cpu:card('cpu','CPU','#4ade80',1),mem:card('mem','Memory','#c084fc'),gpu:card('gpu','Graphics','#60a5fa'),disk:card('disk','Disk','#34d399'),net:card('net','Network','#38bdf8'),pow:card('pow','Power','#facc15'),temp:card('temp','Temperature','#fb923c')};
+const cv=document.createElement('canvas');const cores=document.createElement('div');cores.id='cores';C.cpu.append(cv,cores);
+const top_=document.createElement('div');top_.className='card wide';const tb=document.createElement('table');top_.append(tb);main.append(top_);
+const set=(c,v,s,p)=>{c.v.textContent=v;c.s.textContent=s||'';if(c.f)c.f.style.setProperty('--p',Math.max(0,Math.min(100,p||0))+'%')};
+function draw(){const d=devicePixelRatio||1,w=cv.clientWidth*d,h=cv.clientHeight*d;cv.width=w;cv.height=h;const x=cv.getContext('2d');x.strokeStyle='#263040';for(let i=1;i<4;i++){x.beginPath();x.moveTo(0,h*i/4);x.lineTo(w,h*i/4);x.stroke()}x.strokeStyle='#4ade80';x.lineWidth=2*d;x.beginPath();let on=0;hist.forEach((v,i)=>{if(v==null){on=0;return}const X=w-(hist.length-1-i)*w/59,Y=h-v/100*(h-4*d)-2*d;on?x.lineTo(X,Y):x.moveTo(X,Y);on=1});x.stroke()}
+async function tick(){let wait=1500;try{const r=await fetch('/api/now');if(r.status==401){$('pair').hidden=false;main.hidden=true;$('state').textContent='Not paired yet.';return}const s=await r.json();if(!r.ok)throw 0;$('pair').hidden=true;main.hidden=false;$('state').textContent='Live · '+s.cpu.processes+' processes';
+hist.push(s.cpu.usage);if(hist.length>60)hist.shift();set(C.cpu,P(s.cpu.usage),s.cpu.mhz?(s.cpu.mhz/1000).toFixed(2)+' GHz':'',s.cpu.usage);draw();
+while(cores.children.length<s.cpu.cores.length)cores.append(document.createElement('i'));s.cpu.cores.forEach((c,i)=>cores.children[i].style.height=Math.max(3,c)+'%');
+const m=s.memory;set(C.mem,P(m.used/m.total*100),B(m.used)+' of '+B(m.total),m.used/m.total*100);
+const g=s.gpus[0];C.gpu.hidden=!g;if(g)set(C.gpu,P(g.busy),g.name,g.busy);
+set(C.disk,P(s.disk.busy),'Read '+R(s.disk.read)+' · Write '+R(s.disk.write),s.disk.busy);
+const n=s.net.rx==null?null:s.net.rx+s.net.tx;set(C.net,R(n),'Down '+R(s.net.rx)+' · Up '+R(s.net.tx),n?Math.log10(n+1)/9*100:0);
+set(C.pow,s.watts==null?'—':s.watts.toFixed(1)+' W',s.watts==null?'Not available':'',s.watts);set(C.temp,s.temp==null?'—':s.temp.toFixed(1)+' °C',s.thermal,s.temp);
+tb.replaceChildren(...s.top.map(p=>{const r=tb.insertRow?document.createElement('tr'):0;[p.name,P(p.cpu),B(p.mem)].forEach(t=>{const c=document.createElement('td');c.textContent=t;r.append(c)});return r}))}catch(e){$('state').textContent='Lost the connection. Trying again…';if(!main.hidden){hist.push(null);if(hist.length>60)hist.shift()}wait=3000}setTimeout(tick,wait)}
+$('pair').onsubmit=async e=>{e.preventDefault();$('msg').textContent='';try{const r=await fetch('/api/pair',{method:'POST',body:JSON.stringify({code:$('code').value})});if(r.ok){$('state').textContent='Paired.';tick()}else $('msg').textContent=(await r.json()).error}catch(e){$('msg').textContent='Lost the connection. Try again.'}};
+tick();
+</script>
+</html>

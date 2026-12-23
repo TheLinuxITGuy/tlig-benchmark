@@ -1,0 +1,6 @@
+{ "format": 1, "id": "terminal", "name": "Terminal", "author": "The Linux IT Guy", "description": "Green on black, square corners.",
+  "metrics": { "cornerRadius": 0, "tileCornerRadius": 0 },
+  "surfaces": { "window": "#000000F0", "tile": "clear", "border": "#1F7A3A" },
+  "ink": { "primary": "#4CFF7A", "secondary": "#2BA84E", "cpu": "#4CFF7A", "memory": "#4CFF7A", "gpu": "#4CFF7A", "thermal": "#4CFF7A", "disk": "#4CFF7A", "network": "#4CFF7A", "power": "#4CFF7A" },
+  "typography": { "monospaced": true, "size": 12 }, "meters": { "style": "rows", "columns": 1, "segments": 28 },
+  "quadrants": ["cpu", "memory", "gpu", "thermal", "disk", "network"], "glow": { "radius": 3 } }

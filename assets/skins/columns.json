@@ -1,0 +1,4 @@
+{ "format": 1, "id": "columns", "name": "Columns", "author": "The Linux IT Guy", "description": "Tall meters, like a mixing desk.",
+  "surfaces": { "window": "#191410F5", "tile": "#221B15", "border": "#5A4632" },
+  "ink": { "primary": "#FFE9CC", "secondary": "#B49A78" },
+  "meters": { "style": "vertical", "columns": 4, "segments": 18, "height": 96 }, "show": { "processes": false } }

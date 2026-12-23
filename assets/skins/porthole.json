@@ -1,0 +1,6 @@
+{ "format": 1, "id": "porthole", "name": "Porthole", "author": "The Linux IT Guy", "description": "A round window with four dials.",
+  "metrics": { "borderWidth": 3 },
+  "surfaces": { "window": "#0E1A24F5", "tile": "clear", "border": "#B08D57" },
+  "ink": { "primary": "#F3E9D2", "secondary": "#9DB0BC", "cpu": "#7BE0AD", "memory": "#E5B8F4", "gpu": "#7CC6FE", "thermal": "#F7B267" },
+  "header": { "title": "TLIG" },
+  "meters": { "style": "gauge", "columns": 2 }, "show": { "processes": false, "footer": false }, "shape": { "kind": "circle" } }
