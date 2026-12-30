@@ -129,10 +129,17 @@ main() {
     step "Building $APP (the first build also downloads the Blood compiler, about 80 MB)"
     make -C "$dir"
 
+    # A desktop that is already running doesn't notice a menu folder made after login.
+    local new_menu_folder=""
+    [[ -d /usr/local/share/applications ]] || new_menu_folder=1
+
     step "Installing $APP"
     sudo make -C "$dir" install
 
     printf '\n%sDone.%s Open %s%s%s from your app launcher.\n' "$BOLD" "$RESET" "$BOLD" "$APP" "$RESET"
+    if [[ -n $new_menu_folder ]]; then
+        echo "Not in your app launcher yet? Log out and back in once, because this is the first app installed into /usr/local."
+    fi
     echo "To update later, run the same install command again."
 
     if [[ -z ${TLIG_NO_LAUNCH:-} && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then

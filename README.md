@@ -107,6 +107,7 @@ Your settings stay in `~/.config/tlig-benchmark`, and recordings, history and re
 |---|---|
 | `Clang 19 or newer is missing` | Install the packages for your distro from the manual install. If your distro has no Clang 19, it is too old |
 | `a development package is missing` | Install the packages for your distro from the manual install, then run `make` again |
+| It isn't in the app launcher | Log out and back in once. Some desktops, such as Cinnamon on Linux Mint, only notice the first app in `/usr/local` after that. Until then, run `tlig-benchmark` in a terminal |
 | The window doesn't open | Install a Vulkan driver: `vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian, Ubuntu and Fedora |
 | A reading says **Access restricted** | Linux keeps it for administrators. [How to allow it](docs/linux-permissions.md) |
 | No password window for services or uninstalling | Install a polkit agent, such as `hyprpolkitagent` or `polkit-gnome` |
