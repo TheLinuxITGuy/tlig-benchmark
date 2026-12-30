@@ -1,0 +1,47 @@
+namespace tlig
+
+test "colors of a skin" {
+    assert Rgba.parse("#fff") == .Some(Rgba { r: 255, g: 255, b: 255, a: 255 })
+    assert Rgba.parse("#11223344") == .Some(Rgba { r: 0x11, g: 0x22, b: 0x33, a: 0x44 })
+    assert Rgba.parse("clear") == .Some(Rgba { r: 0, g: 0, b: 0, a: 0 })
+    for bad in ["fff", "#ff", "#gggggg", "#é1", ""] { assert Rgba.parse(bad) is .None }
+}
+
+test "values of a skin are kept in range" {
+    let s = Skin.parse(r#"{"format":1,"id":"x","name":"X","metrics":{"cornerRadius":900},"meters":{"style":"gauge","segments":1,"sweepAngle":10},"quadrants":[],"shape":{"kind":"polygon","sides":99}}"#)?
+    assert s.metrics.corner_radius == 40.0 && s.meters.segments == 4 && s.meters.sweep_angle == 90.0 && s.quadrants.len() == 4
+    assert s.shape == .Polygon { sides: 24, points: [] }
+    assert (try Skin.parse(r#"{"format":2,"id":"x","name":"X"}"#)) is .Err(_)
+    assert (try Skin.parse(r#"{"format":1,"id":"x","name":"X","ink":{"cpu":"red"}}"#)) is .Err(_)
+}
+
+test "skin folders, and pictures from elsewhere" {
+    provide { std.sys.Host } {
+        let d = scratch("skins")?
+        let make = [
+            ("ok.tligskin", r#"{"format":1,"id":"ok","name":"OK","surfaces":{"image":"p.png"}}"#),
+            ("up.tligskin", r#"{"format":1,"id":"up","name":"Up","surfaces":{"image":"../ok.tligskin/p.png"}}"#),
+            ("link.tligskin", r#"{"format":1,"id":"link","name":"Link","surfaces":{"image":"l.png"}}"#),
+            ("dup.tligskin", r#"{"format":1,"id":"default","name":"Mine"}"#),
+        ]
+        for (n, json) in make { write_atomic(join(join(d, n), "skin.json"), json)? }
+        let png = image.png_encode(image.Image { w: 4, h: 4, pixels: std.Vec.filled(64, 9u8) })?
+        std.sys.Fs.write(join(d, "ok.tligskin/p.png"), png)?
+        std.sys.Fs.symlink(join(d, "ok.tligskin/p.png"), join(d, "link.tligskin/l.png"))?
+        std.sys.Fs.make_dir_all(join(d, "none.tligskin"))?
+        let (skins, errors) = load_skins(d)
+        assert skins.len() == BUILT_IN.len() + 1
+        assert errors.len() == 4
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "the skins in assets are the built in ones" {
+    provide { std.sys.Host } {
+        for json in BUILT_IN {
+            let s = Skin.parse(json)?
+            let file = std.sys.Fs.read_text("assets/skins/${s.id}.json")?
+            assert file.trim() == json.trim()
+        }
+    }
+}

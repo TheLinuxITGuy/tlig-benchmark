@@ -1,0 +1,45 @@
+namespace tlig
+
+fn made_up_tray() -> Tray { Tray { cpu: 50.0, mem: 4.0, lines: ["CPU 50.0%", "Memory_x 1 of 2", "Disk"] } }
+
+fn heard(path: str, interface: str, member: str, body: Vec<Value>) -> Message { Message { kind: .Call, serial: 1, path: path.clone(), interface: interface.clone(), member: member.clone(), body: body.clone() } }
+
+test "the icon is lit from the bottom" {
+    let i = tray_icon(50.0, 0.0)
+    assert i.len() == 4096
+    // Three of six segments, and one even at zero.
+    assert i[(29 * 32 + 5) * 4] == 255 && i[(14 * 32 + 5) * 4] == 70 && i[(19 * 32 + 5) * 4] == 255
+    assert i[(29 * 32 + 20) * 4] == 255 && i[(22 * 32 + 20) * 4] == 70
+    assert i[0] == 0 && i[(5 * 32 + 5) * 4] == 0
+}
+
+test "the menu answers and its entries do something" {
+    let t = made_up_tray()
+    let deed = TrayDeed.Nothing
+    let .Some((sig, body)) = t.answer(heard(MENU_PATH, DBUSMENU, "GetLayout", [Value.Number(0), Value.Number(0xffffffff), Value.List([])]), mut deed) else { assert false; return }
+    let bytes = (Message { kind: .Reply, serial: 1, reply_to: 1, sig, body: body.clone() }).to_bytes()?
+    assert (Message.from_bytes(bytes.view_of())?).body == body
+    let .Group(root) = body[1] else { assert false; return }
+    assert root[2].items().len() == 7
+    for (id, want) in [(5u64, "open"), (6, "popout"), (7, "quit"), (1, "nothing")] {
+        deed = .Nothing
+        assert t.answer(heard(MENU_PATH, DBUSMENU, "Event", [Value.Number(id), Value.Text("clicked"), Value.Variant { sig: "s", value: .Text("") }, Value.Number(0)]), mut deed) is .Some(_)
+        assert (match deed { .Open => "open", .Popout => "popout", .Quit => "quit", .Nothing => "nothing" }) == want
+    }
+    deed = .Nothing
+    let _ = t.answer(heard(MENU_PATH, DBUSMENU, "Event", [Value.Number(7), Value.Text("hovered")]), mut deed)
+    assert deed is .Nothing
+}
+
+test "every fact about the icon fits its type" {
+    let t = made_up_tray()
+    let deed = TrayDeed.Nothing
+    for path in [ITEM_PATH, MENU_PATH] {
+        let .Some((sig, body)) = t.answer(heard(path, PROPERTIES, "GetAll", [Value.Text("")]), mut deed) else { assert false; return }
+        let bytes = (Message { kind: .Reply, serial: 1, reply_to: 1, sig, body: body.clone() }).to_bytes()?
+        assert (Message.from_bytes(bytes.view_of())?).body == body
+    }
+    assert t.answer(heard(ITEM_PATH, PROPERTIES, "Get", [Value.Text(ITEM), Value.Text("Nope")]), mut deed) is .None
+    assert t.answer(heard(ITEM_PATH, ITEM, "Activate", [Value.Number(0), Value.Number(0)]), mut deed) is .Some(_)
+    assert deed is .Open
+}

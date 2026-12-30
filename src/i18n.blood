@@ -1,0 +1,34 @@
+/// The language of the interface. The English text is the key, so anything that isn't translated
+/// yet shows in English.
+namespace tlig
+
+pub const LANGUAGES: [(str, str); 5] = [("en", "English"), ("es", "Español"), ("fr", "Français"), ("de", "Deutsch"), ("pt", "Português (Brasil)")]
+
+pub struct Words { map: Map<str, str> = Map.new() }
+
+/// The texts of a language; none for English.
+pub fn Words.load(code: str) -> Words {
+    let words = Words {}
+    let column: u64 = 0
+    for i in 0..LANGUAGES.len { if LANGUAGES[i].0 == code { column = i } }
+    if column == 0 { return words }
+    for line in LANGUAGE_TABLE.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let f = line.split("\t")
+        if f.len() > column { words.map.insert(f[0].clone(), f[column].clone()) }
+    }
+    words
+}
+
+pub fn Words.t(w: Words, key: str) -> str {
+    w.map.get_cloned_str(key) ?? key.clone()
+}
+
+/// The language to use: the one chosen, or the system's if that is empty.
+pub fn language(chosen: str, vars: Vars) -> str {
+    if !chosen.is_empty() { return chosen.clone() }
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if vars.get(name) is .Some(v) { return if v.len >= 2 { v[0..v.floor_char_boundary(2)].clone() } else { "en" } }
+    }
+    "en"
+}

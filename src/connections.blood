@@ -1,0 +1,156 @@
+/// Open ports and connections, and which program owns each one.
+namespace tlig
+
+@derive(Copy, Eq, Show)
+pub enum Exposure {
+    /// Listening on every address, or on a public one.
+    Network,
+    /// Listening on one private address.
+    Lan,
+    /// Only this computer can reach it.
+    Local,
+    /// A UDP port the system picked for a program that is mostly sending, such as a browser.
+    /// Nobody knows its number, but it isn't closed.
+    Temporary,
+    /// Not listening.
+    None,
+}
+
+pub fn Exposure.rank(e: Exposure) -> u64 { match e { .Network => 0, .Lan => 1, .Local => 2, .Temporary => 3, .None => 4 } }
+
+pub struct Connection {
+    proto: str,
+    local: str,
+    local_port: u64,
+    remote: str,
+    remote_port: u64,
+    state: str,
+    uid: u64,
+    pid: Option<i32> = .None,
+    process: str = "",
+    exposure: Exposure,
+}
+
+const STATES: [str; 12] = ["?", "Established", "Connecting", "Handshake", "Closing (FIN 1)", "Closing (FIN 2)", "Time wait", "Closed", "Close wait", "Last ACK", "Listening", "Closing"]
+
+pub fn list_connections() -> Vec<Connection> needs { std.sys.Fs } {
+    let owners: Map<u64, i32> = Map.new()
+    for p in names_in("/proc") {
+        let .Some(pid) = parse_number(p) else { continue }
+        for f in names_in("/proc/$p/fd") {
+            if socket_number(link_to("/proc/$p/fd/$f") ?? "") is .Some(i) { owners.insert(i, pid.to_i32()) }
+        }
+    }
+    let range = numbers(read("/proc/sys/net/ipv4/ip_local_port_range") ?? "")
+    if range.len() != 2 { range = [32768, 60999] }
+    let out: Vec<Connection> = []
+    for (file, proto) in [("tcp", "TCP"), ("tcp6", "TCP 6"), ("udp", "UDP"), ("udp6", "UDP 6")] {
+        for l in (read("/proc/net/$file") ?? "").lines() {
+            let .Some((c, inode)) = parse_connection(l, proto) else { continue }
+            c.pid = owners.get_cloned(inode)
+            if c.pid is .Some(pid) {
+                if proto.starts_with("UDP") && c.exposure == .Network && c.local_port >= range[0] && c.local_port <= range[1] && port_name(c.local_port).is_empty() { c.exposure = .Temporary }
+                if proc_stat(pid) is .Some(st) { c.process = st.name.clone() }
+            }
+            out.push(c)
+        }
+    }
+    out.sort_by { a, b =>
+        if a.exposure != b.exposure { a.exposure.rank().cmp(b.exposure.rank()) }
+        else if a.local_port != b.local_port { a.local_port.cmp(b.local_port) }
+        else { std.text.cmp(a.proto, b.proto) }
+    }
+    out
+}
+
+/// Addresses are hexadecimal words in the machine's own byte order.
+fn address(s: str) -> Option<(Vec<u8>, u64)> {
+    let .Some((a, p)) = cut(s, ":") else { return .None }
+    if a.len != 8 && a.len != 32 { return .None }
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < a.len {
+        let .Some(w) = parse_base(a[i..i + 8], 16) else { return .None }
+        b.push_u32_le(w.to_u32())
+        i += 8
+    }
+    // An IPv4 address inside an IPv6 one.
+    if b.len() == 16 && b.view_range(0, 12) == [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255] { b.drop_front(12) }
+    let .Some(port) = parse_base(p, 16) else { return .None }
+    .Some((b, port))
+}
+
+pub fn ip_text(b: Vec<u8>) -> str {
+    if b.len() == 4 { return "${b[0]}.${b[1]}.${b[2]}.${b[3]}" }
+    let w = std.Vec.from_fn(8) { i => b[i * 2].to_u64() * 256 + b[i * 2 + 1].to_u64() }
+    // The longest run of zeros, if it has more than one, is written as `::`.
+    let best: u64 = 8
+    let most: u64 = 1
+    let i: u64 = 0
+    while i < 8 {
+        let n: u64 = 0
+        while i + n < 8 && w[i + n] == 0 { n += 1 }
+        if n > most { best = i; most = n }
+        i += n + 1
+    }
+    let out = ""
+    i = 0
+    while i < 8 {
+        if i == best { out.push("::"); i += most; continue }
+        if !out.is_empty() && !out.ends_with(":") { out.push(":") }
+        out.push(std.text.fmt_hex_u64(w[i], 1))
+        i += 1
+    }
+    out
+}
+
+fn exposure_of(b: Vec<u8>) -> Exposure {
+    if b.len() == 4 {
+        if b[0] == 127 { return .Local }
+        // Private and link-local addresses; groups such as mDNS stay on the local network too.
+        let lan = b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || (b[0] >= 224 && b[0] < 240)
+        return if lan { .Lan } else { .Network }
+    }
+    if ip_text(b) == "::1" { return .Local }
+    if (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) { .Lan } else { .Network }
+}
+
+/// A line of `/proc/net/tcp` or `udp`, and the number of its socket.
+pub fn parse_connection(line: str, proto: str) -> Option<(Connection, u64)> {
+    let f = line.split_whitespace()
+    if f.len() < 10 { return .None }
+    let .Some((local, local_port)) = address(f[1]) else { return .None }
+    let .Some((remote, remote_port)) = address(f[2]) else { return .None }
+    let .Some(st) = parse_base(f[3], 16) else { return .None }
+    let .Some(inode) = parse_number(f[9]) else { return .None }
+    let udp = proto.starts_with("UDP")
+    // UDP has no listening state: a socket without a peer accepts from anyone.
+    let listening = if udp { remote_port == 0 } else { st == 10 }
+    let state = if udp { if listening { "Open" } else { "Connected" } } else if st < 12 { STATES[st].clone() } else { "?" }
+    .Some((Connection {
+        proto: proto.clone(),
+        local: ip_text(local),
+        local_port,
+        remote: ip_text(remote),
+        remote_port,
+        state,
+        uid: parse_number(f[7]) ?? 0,
+        exposure: if listening { exposure_of(local) } else { .None },
+    }, inode))
+}
+
+const PORTS: [(u64, u64, str); 33] = [
+    (22, 22, "SSH"), (25, 25, "Mail (SMTP)"), (53, 53, "DNS"), (67, 68, "DHCP"), (80, 80, "HTTP"), (123, 123, "Time (NTP)"),
+    (137, 139, "NetBIOS"), (443, 443, "HTTPS"), (445, 445, "File sharing (SMB)"), (546, 547, "DHCPv6"), (631, 631, "Printing (CUPS)"),
+    (1714, 1764, "KDE Connect"), (1900, 1900, "SSDP"), (2049, 2049, "NFS"), (3000, 3000, "Dev server"), (3306, 3306, "MySQL"),
+    (3389, 3389, "Remote Desktop"), (5353, 5353, "mDNS"), (5355, 5355, "LLMNR"), (5432, 5432, "PostgreSQL"), (5900, 5905, "VNC"),
+    (6379, 6379, "Redis"), (8000, 8000, "HTTP (alt)"), (8080, 8080, "HTTP (alt)"), (8384, 8384, "Syncthing"), (11434, 11434, "Ollama"),
+    (21027, 21027, "Syncthing"), (22000, 22000, "Syncthing"), (27036, 27036, "Steam"), (27040, 27040, "Steam"), (41641, 41641, "Tailscale"),
+    (51820, 51820, "WireGuard"), (53317, 53317, "LocalSend"),
+]
+
+/// Names for ports people actually meet.
+pub fn port_name(p: u64) -> str {
+    for (from, to, name) in PORTS { if p >= from && p <= to { return name.clone() } }
+    ""
+}

@@ -6,14 +6,14 @@ Every test has a fixed reference value that scores 1,000 points. The references 
 - The score of a group is the geometric mean of its tests, and the total is the geometric mean of the five groups. No single test can carry the score.
 - The total only appears when all five groups were run.
 - The `±` value is half the gap between the best and the worst round. Above 10% something else was probably using the computer.
-- References never change, so old results stay comparable.
+- References never change, so old results stay comparable. Version 0.2 has a new compression test with its own reference, and moved the other processor tests to a new compiler, so compare processor scores only with others from 0.2 or newer.
 
 | Group | Test | Reference | What it does |
 |---|---|---|---|
 | CPU, one core and all cores | Integer | 3,600 and 26,500 Mnum/s | Finds prime numbers with a sieve that fits in the cache |
 | | Floating point | 27 and 210 Msteps/s | Simulates planets pulling on each other |
 | | Hashing | 2,200 and 31,000 MB/s | SHA-256, with the processor's own instructions if it has them |
-| | Compression | 23 and 210 MB/s | Deflate on text like data |
+| | Compression | 115 and 1,050 MB/s | Deflate on text like data |
 | Memory | Read, write, copy | 40, 20 and 21 GB/s | Up to eight threads, on 512 MB in total, far more than the cache holds |
 | | Latency | 133 ns | One core follows a random chain. Lower is better |
 | Disk | Sequential write and read | 3,400 and 3,700 MB/s | A 1 GB file, bypassing the system's file cache where the file system allows it |

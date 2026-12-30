@@ -1,0 +1,225 @@
+/// The pages Settings and Phone view.
+namespace tlig
+
+const CHANNEL: str = "https://www.youtube.com/@TheLinuxITGuy"
+const SPEEDS: [(u64, str); 4] = [(500, "Fast (0.5 s)"), (1000, "Normal (1 s)"), (2000, "Slow (2 s)"), (5000, "Very slow (5 s)")]
+
+/// A setting: its name and explanation, and how to change it.
+fn setting(mut v: ui.View<Msg>, a: State, w: f32, name: str, help: str, change: (mut ui.View<Msg>) -> ()) {
+    let p = a.palette
+    let nw = std.f32.min(430.0, w * 0.55)
+    v.row(name, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("about", ui.Box { w: px(nw), gap: 1.0 }) { mut v =>
+            wrapped(mut v, "name", a.t(name), 15.0, p.text)
+            if !help.is_empty() { wrapped(mut v, "help", help, 13.0, p.dim) }
+        }
+        change(mut v)
+    }
+}
+
+fn on_off(mut v: ui.View<Msg>, a: State, w: f32, name: str, help: str, on: bool, turned: Settings) {
+    setting(mut v, a, w, name, help) { mut v => check(mut v, a, name, "", on, true, .Settings(turned.clone())) }
+}
+
+fn settings_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let s = a.settings.clone()
+    let w = std.f32.min(r.w, 760.0)
+    v.scroll("settings", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+        title(mut v, a, "appearance", a.t("Appearance"), 18.0)
+        setting(mut v, a, w, "Language", "Longer explanations are in English for now.") { mut v =>
+            let shown = a.t("Match system")
+            let items: Vec<MenuItem> = [option_of(shown, s.language.is_empty(), .Settings(Settings { language: "", ..s.clone() }))]
+            for (code, name) in LANGUAGES {
+                if code == s.language { shown = name.clone() }
+                items.push(option_of(name, code == s.language, .Settings(Settings { language: code.clone(), ..s.clone() })))
+            }
+            combo(mut v, a, "Language", 190.0, shown, items)
+        }
+        setting(mut v, a, w, "Colors", "Match system follows your Omarchy theme and changes with it.") { mut v =>
+            let (shown, items): (str, Vec<MenuItem>) = ("", [])
+            for (t, name) in TINTS {
+                if t == s.tint { shown = a.t(name) }
+                items.push(option_of(a.t(name), t == s.tint, .Settings(Settings { tint: t, ..s.clone() })))
+            }
+            combo(mut v, a, "Colors", 190.0, shown, items)
+        }
+        setting(mut v, a, w, "Saturation", "") { mut v => slider(mut v, a, "Saturation", s.saturation) }
+        setting(mut v, a, w, "Text size", "") { mut v =>
+            let items: Vec<MenuItem> = []
+            for x in [100u16, 110, 125, 150, 175, 200] { items.push(option_of("$x%", x == s.text_size, .Settings(Settings { text_size: x, ..s.clone() }))) }
+            combo(mut v, a, "Text size", 100.0, "${s.text_size}%", items)
+        }
+        on_off(mut v, a, w, "High contrast", "", s.high_contrast, Settings { high_contrast: !s.high_contrast, ..s.clone() })
+        on_off(mut v, a, w, "Glow", "", s.glow, Settings { glow: !s.glow, ..s.clone() })
+        on_off(mut v, a, w, "Striped rows", "", s.row_highlights, Settings { row_highlights: !s.row_highlights, ..s.clone() })
+        separator(mut v, a, "line-1")
+        title(mut v, a, "measuring", a.t("Measuring"), 18.0)
+        setting(mut v, a, w, "Update speed", "Faster updates use a little more processor time.") { mut v =>
+            let (shown, items): (str, Vec<MenuItem>) = ("Custom", [])
+            for (ms, name) in SPEEDS {
+                if ms == s.interval_ms { shown = a.t(name) }
+                items.push(option_of(a.t(name), ms == s.interval_ms, .Settings(Settings { interval_ms: ms, ..s.clone() })))
+            }
+            combo(mut v, a, "Update speed", 150.0, shown, items)
+        }
+        setting(mut v, a, w, "Animation", "How often moving graphs are drawn. Drawing nearly stops while the window can't be seen.") { mut v =>
+            let items: Vec<MenuItem> = []
+            for x in [1u16, 5, 10, 15, 30, 60, 120] { items.push(option_of("$x fps", x == s.frame_rate, .Settings(Settings { frame_rate: x, ..s.clone() }))) }
+            combo(mut v, a, "Animation", 150.0, "${s.frame_rate} fps", items)
+        }
+        setting(mut v, a, w, "Temperature unit", "") { mut v =>
+            radio(mut v, a, "°C", !s.fahrenheit, .Settings(Settings { fahrenheit: false, ..s.clone() }))
+            radio(mut v, a, "°F", s.fahrenheit, .Settings(Settings { fahrenheit: true, ..s.clone() }))
+        }
+        setting(mut v, a, w, "Network rates", "") { mut v =>
+            radio(mut v, a, a.t("Bytes"), !s.bits, .Settings(Settings { bits: false, ..s.clone() }))
+            radio(mut v, a, a.t("Bits"), s.bits, .Settings(Settings { bits: true, ..s.clone() }))
+        }
+        on_off(mut v, a, w, "Include TLIG Benchmark in the process list", "", s.include_self, Settings { include_self: !s.include_self, ..s.clone() })
+        separator(mut v, a, "line-2")
+        title(mut v, a, "window", a.t("Window"), 18.0)
+        on_off(mut v, a, w, "Keep an icon in the notification area after closing", "A live CPU and memory meter. Its menu opens this window again.", s.close_to_tray, Settings { close_to_tray: !s.close_to_tray, ..s.clone() })
+        setting(mut v, a, w, "Popout skin", "The popout is a small window with the main readings.") { mut v =>
+            let (shown, items): (str, Vec<MenuItem>) = ("Default", [])
+            if a.skins.value is .Some(.Ok(list)) {
+                for k in list {
+                    if k.id == s.skin { shown = k.name.clone() }
+                    items.push(option_of(k.name, k.id == s.skin, .Settings(Settings { skin: k.id.clone(), ..s.clone() })))
+                }
+            }
+            combo(mut v, a, "Popout skin", 140.0, shown, items)
+            icon_button(mut v, a, I_PICTURE_IN_PICTURE, "Open the popout", .Popout)
+            icon_button(mut v, a, I_FOLDER_OPEN, "Open the skins folder", .OpenSkins)
+            icon_button(mut v, a, I_ARROWS_CLOCKWISE, "Reload skins", .ReloadSkins)
+            if !a.skin_errors.is_empty() {
+                v.row("warning", ui.Box { w: .Hug }) { mut v => icon(mut v, "icon", I_WARNING, 18.0, p.warn) }
+                tip(mut v, a, std.text.join(a.skin_errors, "\n"))
+            }
+        }
+        setting(mut v, a, w, "Screensaver", "Driven by how busy the computer is. F12 starts it, Escape ends it.") { mut v => button(mut v, a, "Start", .Saver(true)) }
+        separator(mut v, a, "line-3")
+        title(mut v, a, "updates", a.t("Updates"), 18.0)
+        on_off(mut v, a, w, "Check when the app starts", "Asks GitHub for the newest version number. Nothing about this computer is sent.", s.check_updates, Settings { check_updates: !s.check_updates, ..s.clone() })
+        beside(mut v, "check") { mut v =>
+            button_if(mut v, a, "Check now", !a.update.busy, .Start(.Update))
+            words(mut v, "version", "Version $VERSION", 14.0, p.dim)
+            if a.update.busy { spinner(mut v, a, "checking") } else if a.update.value is .Some(r) {
+                match r {
+                    .Ok(.Some(n)) => {
+                        words(mut v, "newer", "$n is available", 14.0, p.good)
+                        press(mut v, a, "download", Btn { label: a.t("Download"), bare: true, ink: .Some(p.accent) }, .Link(releases_page()))
+                    }
+                    .Ok(.None) => words(mut v, "newest", "This is the newest version.", 14.0, p.good)
+                    .Err(e) => words(mut v, "error", e.message, 14.0, p.warn)
+                }
+            }
+        }
+        separator(mut v, a, "line-4")
+        button(mut v, a, "Reset all settings…", .Ask(Question {
+            title: "Reset all settings?"
+            body: "Every setting goes back to how it was when first installed. Recordings, benchmark results and paired phones stay."
+            button: "Reset"
+            does: [.Settings(Settings { page: s.page.clone() }), .Remote(false)]
+        }))
+        gap(mut v, "gap", 2.0)
+        wrapped(mut v, "license", "TLIG Benchmark is free and open source under the MIT license. It has no accounts, ads, paid features or tracking.", 13.5, p.dim)
+        wrapped(mut v, "keys", "Keys: Ctrl+1 to 9 pages, Ctrl+F search, Ctrl+R record, Space freeze, Ctrl+B menu, F12 screensaver, Ctrl+Q quit.", 13.5, p.dim)
+        v.row("channel", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            if a.logo is .Some(i) {
+                let round = v.style(ui.Style { radius: 12.0, clip_children: true })
+                v.stack("logo", ui.Box { w: px(64.0), h: px(64.0), style: round }) { mut v => v.image("image", ui.Size { w: 64.0, h: 64.0 }, i) }
+                v.on_click(.Link(CHANNEL))
+                v.describe_label("The Linux IT Guy logo")
+            }
+            v.col("text", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                title(mut v, a, "name", "The Linux IT Guy", 18.0)
+                press(mut v, a, "The Linux IT Guy on YouTube", Btn { icon: I_YOUTUBE_LOGO, label: "youtube.com/@TheLinuxITGuy", bare: true, ink: .Some(p.accent), size: 14.0 }, .Link(CHANNEL))
+            }
+        }
+    }
+}
+
+fn phone_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let w = std.f32.min(r.w, 720.0)
+    let f = a.remote
+    v.scroll("phone", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+        v.col("inner", ui.Box { w: px(w), gap: 9.0 }) { mut v =>
+            wrapped(mut v, "about", "Watch this computer from any phone or tablet, in its browser. There is no app to install. The phone can only look: it can't change anything here.", 14.5, p.text)
+            check(mut v, a, "allow", a.t("Allow phones to connect"), a.settings.remote, true, .Remote(!a.settings.remote))
+            if !a.remote_error.is_empty() { notice(mut v, a, "error", p.bad, a.remote_error) }
+            if !f.on { return }
+            if f.code.is_empty() { button_with(mut v, a, I_DEVICE_MOBILE, "Pair a phone", .Pair) } else {
+                pairing_card(mut v, a, f, w)
+                wrapped(mut v, "firewall", "If the page doesn't open, the firewall may be blocking it. With ufw (Omarchy's default): sudo ufw allow ${f.port}/tcp", 13.5, p.dim)
+                if fold(mut v, a, "private", "Check that the connection is private") {
+                    wrapped(mut v, "how", "The browser's certificate details should show this SHA-256 fingerprint. If they differ, someone is in between: don't type the code.", 14.5, p.text)
+                    v.col("print", ui.Box {}) { mut v =>
+                        // Two lines, because it has no spaces to break it at.
+                        let half = f.fingerprint.len / 2 + 1
+                        if f.fingerprint.len > 60 {
+                            num(mut v, "first", f.fingerprint[0..half], 12.0, p.text)
+                            num(mut v, "second", f.fingerprint[half..f.fingerprint.len], 12.0, p.text)
+                        }
+                    }
+                }
+            }
+            gap(mut v, "gap", 2.0)
+            title(mut v, a, "paired", a.t("Paired devices"), 18.0)
+            if f.devices.is_empty() { words(mut v, "none", "None yet.", 14.0, p.dim) }
+            for (hash, name, added) in f.devices {
+                beside(mut v, hash) { mut v =>
+                    icon(mut v, "icon", I_DEVICE_MOBILE, 18.0, p.accent)
+                    words(mut v, "name", name, 14.5, p.text)
+                    words(mut v, "since", "${a.t("Since")} ${datetime(added, a.zone)}", 13.5, p.dim)
+                    button(mut v, a, "Remove", .Forget(hash.clone()))
+                }
+            }
+            gap(mut v, "gap-2", 2.0)
+            wrapped(mut v, "note", "Phones get the readings on the Summary page and the names of the busiest programs. Traffic is encrypted and goes straight to the phone, over your local network or a VPN such as Tailscale. Other addresses are refused.", 13.5, p.dim)
+        }
+    }
+}
+
+fn pairing_card(mut v: ui.View<Msg>, a: State, f: RemoteInfo, w: f32) {
+    let p = a.palette
+    let ips: Vec<str> = if a.addresses.value is .Some(.Ok(x)) { x.clone() } else { [] }
+    card(mut v, a, "pairing", w) { mut v =>
+        v.row("row", ui.Box { gap: 20.0 }) { mut v =>
+            if !ips.is_empty() { qr_picture(mut v, "https://${ips[0]}:${f.port}/") }
+            v.col("steps", ui.Box { w: px(w - 26.0 - (if ips.is_empty() { 0.0 } else { 188.0 })), gap: 8.0 }) { mut v =>
+                if ips.is_empty() {
+                    words(mut v, "offline", if a.addresses.value is .None { a.t("Loading…") } else { "This computer isn't connected to a network." }, 14.5, p.warn)
+                } else {
+                    wrapped(mut v, "one", "1. On the same network, scan the code or open:", 14.5, p.text)
+                    num(mut v, "url", "https://${ips[0]}:${f.port}/", 16.0, p.accent)
+                    for i in 1..ips.len() { words(mut v, "or-$i", "or https://${ips[i]}:${f.port}/", 13.0, p.dim) }
+                }
+                wrapped(mut v, "two", "2. The browser warns that it doesn't know this computer. That's expected: choose to continue.", 14.5, p.text)
+                wrapped(mut v, "three", "3. Type this code on the phone:", 14.5, p.text)
+                num(mut v, "code", f.code, 38.0, p.text)
+                num(mut v, "left", "${f.left / 60}:${if f.left % 60 < 10 { "0" } else { "" }}${f.left % 60} left", 14.0, p.dim)
+            }
+        }
+    }
+}
+
+fn qr_picture(mut v: ui.View<Msg>, text: str) {
+    let .Some(q) = qr_code(text) else { return }
+    let side = 168.0f32
+    v.stack("qr", ui.Box { w: px(side), h: px(side) }) { mut v =>
+        // Scanners need dark on light with a quiet edge, whatever the theme.
+        draw_box(mut v, 0.0, 0.0, side, side, rgb(0xffffff), 6.0)
+        let k = side / (q.size + 6).to_f32()
+        for y in 0..q.size {
+            let x = 0u64
+            while x < q.size {
+                let from = x
+                while x < q.size && q.dark[y * q.size + x] { x += 1 }
+                if x > from { draw_box(mut v, (from + 3).to_f32() * k, (y + 3).to_f32() * k, (x - from).to_f32() * k, k + 0.3, rgb(0), 0.0) } else { x += 1 }
+            }
+        }
+    }
+    v.describe_label("QR code for $text")
+}

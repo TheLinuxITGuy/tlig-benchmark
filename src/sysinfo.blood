@@ -1,0 +1,555 @@
+/// Facts about the machine, plus storage and network details.
+namespace tlig
+
+pub struct Section { title: str, rows: Vec<(str, str)> }
+
+pub struct CpuFacts {
+    model: str = "",
+    sockets: u64 = 0,
+    cores: u64 = 0,
+    threads: u64 = 0,
+    l1: Option<u64> = .None,
+    l2: Option<u64> = .None,
+    l3: Option<u64> = .None,
+    virtualization: str = "",
+    hypervisor: Option<str> = .None,
+    features: Vec<str> = [],
+}
+
+pub struct MemoryFacts {
+    /// Empty with a reason when the firmware table isn't readable.
+    modules: Vec<MemoryModule> = [],
+    slots: u64 = 0,
+    denied: bool = false,
+    missing: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct MemoryModule {
+    size: u64 = 0,
+    kind: str = "",
+    form: str = "",
+    speed: u64 = 0,
+    maker: str = "",
+    part: str = "",
+    slot: str = "",
+}
+
+pub struct DiskFacts {
+    name: str = "",
+    model: str = "",
+    size: u64 = 0,
+    kind: str = "",
+    removable: bool = false,
+    system: bool = false,
+    mounts: Vec<Mount> = [],
+    /// (label, value) pairs from SMART.
+    smart: Vec<(str, str)> = [],
+    /// Why there are none.
+    no_smart: str = "",
+    healthy: Option<bool> = .None,
+}
+
+@derive(Eq, Show)
+pub struct Mount { path: str = "", fs: str = "", size: u64 = 0, used: u64 = 0 }
+
+pub struct NetFacts {
+    name: str = "",
+    kind: str = "",
+    mac: str = "",
+    ipv4: Vec<str> = [],
+    ipv6: Vec<str> = [],
+    speed: Option<str> = .None,
+    up: bool = false,
+    wifi: Vec<(str, str)> = [],
+    driver: str = "",
+}
+
+pub struct Facts {
+    sections: Vec<Section> = [],
+    cpu: CpuFacts = CpuFacts {},
+    memory: MemoryFacts = MemoryFacts {},
+    disks: Vec<DiskFacts> = [],
+    nets: Vec<NetFacts> = [],
+}
+
+pub fn gather(vars: Vars) -> Facts needs { Host } {
+    let f = Facts { cpu: cpu_facts(), memory: memory_facts(), disks: disk_facts(), nets: net_facts() }
+    f.sections = sections(f, vars)
+    f
+}
+
+// ---------------------------------------------------------------------------
+// JSON written by other programs
+// ---------------------------------------------------------------------------
+
+/// The value under `key`, or null.
+pub fn sub(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)? } catch { NotFound {} => .Null }
+}
+
+pub fn text_in(v: std.json.Value, key: str) -> str { sub(v, key).as_str() ?? "" }
+
+pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if (try v.at(i)) is .Ok(x) { out.push(x) } }
+    out
+}
+
+/// A number, also when it is written as text.
+fn whole_in(v: std.json.Value, key: str) -> u64 {
+    let x = sub(v, key)
+    if x.as_u64() is .Some(n) { return n }
+    parse_number(x.as_str() ?? "") ?? 0
+}
+
+fn yes(v: std.json.Value, key: str) -> bool { sub(v, key).as_bool() ?? (text_in(v, key) == "1") }
+
+/// `busctl` writes every value as `{"type":..,"data":..}`.
+fn bus(v: std.json.Value, key: str) -> std.json.Value { sub(sub(v, key), "data") }
+
+fn json_of(argv: Vec<str>) -> std.json.Value needs { std.sys.Process } {
+    let text = try { run(argv)? } catch { Failure { .. } => return .Null }
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+// ---------------------------------------------------------------------------
+// Processor and memory
+// ---------------------------------------------------------------------------
+
+fn cache_total(level: str, cpus: Vec<u64>) -> Option<u64> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0
+    for c in cpus {
+        let dir = "/sys/devices/system/cpu/cpu$c/cache"
+        for name in names_in(dir) {
+            let i = join(dir, name)
+            if (line_of(join(i, "level")) ?? "") != level { continue }
+            if !seen.insert("${line_of(join(i, "type")) ?? ""} ${line_of(join(i, "shared_cpu_list")) ?? ""}") { continue }
+            let .Some(s) = line_of(join(i, "size")) else { return .None }
+            let mega = s.ends_with("M")
+            let .Some(n) = parse_number(s.replace("K", "").replace("M", "")) else { return .None }
+            total += n * (if mega { 1048576 } else { 1024 })
+        }
+    }
+    if total > 0 { .Some(total) } else { .None }
+}
+
+/// The value of the first `key : value` line, as in `/proc/cpuinfo`.
+fn labeled(text: str, key: str) -> Option<str> {
+    for l in text.lines_views() {
+        if !l.starts_with(key) { continue }
+        if cut(l, ":") is .Some((k, v)) { if k.trim() == key { return .Some(v.trim().clone()) } }
+    }
+    .None
+}
+
+fn or_else(a: Option<str>, move b: Option<str>) -> Option<str> { if a is .Some(_) { a.clone() } else { b } }
+
+/// "x86_64" or "aarch64".
+pub fn machine() -> str needs { std.sys.Process } {
+    try { run(["uname", "-m"])?.trim().clone() } catch { Failure { .. } => "Unknown" }
+}
+
+fn distinct(cpus: Vec<u64>, file: str) -> u64 needs { std.sys.Fs } {
+    let set: Set<str> = Set.new()
+    for c in cpus { if line_of("/sys/devices/system/cpu/cpu$c/topology/$file") is .Some(s) { let _ = set.insert(s) } }
+    std.num.max(set.len(), 1)
+}
+
+const FEATURES: [(str, str); 8] = [("aes", "AES"), ("sha_ni", "SHA"), ("avx", "AVX"), ("avx2", "AVX2"), ("avx512f", "AVX-512"), ("fma", "FMA"), ("asimd", "NEON"), ("sve", "SVE")]
+
+fn cpu_facts() -> CpuFacts needs { Host } {
+    let info = read("/proc/cpuinfo") ?? ""
+    let flags = (or_else(labeled(info, "flags"), labeled(info, "Features")) ?? "").split(" ")
+    let cpus = cpu_list(line_of("/sys/devices/system/cpu/online") ?? "")
+    let hypervisor: Option<str> = .None
+    if flags.contains("hypervisor") {
+        hypervisor = .Some(try { run(["systemd-detect-virt", "--vm"])?.trim().clone() } catch { Failure { .. } => "Yes" })
+    }
+    let features: Vec<str> = []
+    for (f, name) in FEATURES { if flags.contains(f) { features.push(name.clone()) } }
+    let model = or_else(labeled(info, "model name"), or_else(labeled(info, "Model"), line_of("/proc/device-tree/model"))) ?? machine()
+    CpuFacts {
+        model: model.replace("\0", ""),
+        sockets: distinct(cpus, "physical_package_id"),
+        cores: distinct(cpus, "thread_siblings_list"),
+        threads: cpus.len(),
+        l1: cache_total("1", cpus),
+        l2: cache_total("2", cpus),
+        l3: cache_total("3", cpus),
+        virtualization: if flags.contains("svm") { "AMD-V" } else if flags.contains("vmx") { "Intel VT-x" } else if exists("/dev/kvm") { "KVM" } else { "Not available" },
+        hypervisor,
+        features,
+    }
+}
+
+fn memory_facts() -> MemoryFacts needs { std.sys.Fs } {
+    let table = try std.sys.Fs.read("/sys/firmware/dmi/tables/DMI")
+    match move table {
+        .Ok(t) => { let (modules, slots) = parse_dmi(t); MemoryFacts { modules, slots } }
+        .Err(e) => if e.kind is .Denied { MemoryFacts { denied: true } } else { MemoryFacts { missing: true } }
+    }
+}
+
+fn le(b: [u8], at: u64, size: u64) -> u64 {
+    if at + size > b.len { return 0 }
+    let v: u64 = 0
+    for i in 0..size { v |= b[at + i].to_u64() << (i * 8) }
+    v
+}
+
+/// Strings are counted from 1; 0 means there is none.
+fn string_at(strings: Vec<str>, n: u64) -> str { if n > 0 && n <= strings.len() { strings[n - 1].clone() } else { "" } }
+
+/// SMBIOS "Memory Device" records (type 17), and how many slots there are.
+fn parse_dmi(t: [u8]) -> (Vec<MemoryModule>, u64) {
+    let v: Vec<MemoryModule> = []
+    let slots: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= t.len {
+        let kind = t[i]
+        let len = t[i + 1].to_u64()
+        if len < 4 || i + len > t.len { break }
+        let rec = t[i..i + len]
+        // Strings follow the record and end with an empty one.
+        let j = i + len
+        let strings: Vec<str> = []
+        while j < t.len && t[j] != 0 {
+            let end = j
+            while end < t.len && t[end] != 0 { end += 1 }
+            strings.push(std.text.from_utf8_lossy(t[j..end]).trim().clone())
+            j = end + 1
+        }
+        i = if strings.is_empty() { j + 2 } else { j + 1 }
+        if kind == 127 { break }
+        if kind != 17 { continue }
+        slots += 1
+        let size = le(rec, 0x0c, 2)
+        if size == 0 || size == 0xffff { continue }
+        size = if size == 0x7fff { le(rec, 0x1c, 4) << 20 } else if size & 0x8000 != 0 { (size & 0x7fff) << 10 } else { size << 20 }
+        let speed = le(rec, 0x20, 2)
+        if speed == 0 { speed = le(rec, 0x15, 2) }
+        if speed == 0xffff { speed = le(rec, 0x54, 4) }
+        v.push(MemoryModule {
+            size,
+            kind: match le(rec, 0x12, 1) {
+                0x18 => "DDR3"
+                0x1a => "DDR4"
+                0x1b => "LPDDR"
+                0x1c => "LPDDR2"
+                0x1d => "LPDDR3"
+                0x1e => "LPDDR4"
+                0x20 => "HBM"
+                0x21 => "HBM"
+                0x22 => "DDR5"
+                0x23 => "LPDDR5"
+                _ => "Unknown"
+            },
+            form: match le(rec, 0x0e, 1) {
+                0x09 => "DIMM"
+                0x0d => "SODIMM"
+                0x0b => "Soldered (row of chips)"
+                0x10 => "Die"
+                _ => "Other"
+            },
+            speed,
+            slot: string_at(strings, le(rec, 0x10, 1)),
+            maker: string_at(strings, le(rec, 0x17, 1)),
+            part: string_at(strings, le(rec, 0x1a, 1)),
+        })
+    }
+    (v, slots)
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+fn disk_facts() -> Vec<DiskFacts> needs { Host } {
+    let v = json_of(["lsblk", "-J", "-b", "-o", "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,ROTA,RM,TRAN,FSSIZE,FSUSED"])
+    let objects = json_of(["busctl", "--json=short", "call", "org.freedesktop.UDisks2", "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"])
+    let map = try { sub(objects, "data").at(0)? } catch { NotFound {} => .Null }
+    let out: Vec<DiskFacts> = []
+    for d in items_of(sub(v, "blockdevices")) {
+        let name = text_in(d, "name")
+        let size = whole_in(d, "size")
+        if text_in(d, "type") != "disk" || name.starts_with("zram") || name.starts_with("loop") || size == 0 { continue }
+        let mounts: Vec<Mount> = []
+        walk_mounts(d, mut mounts)
+        let tran = std.text.upper(text_in(d, "tran"))
+        let model = sub(d, "model").as_str() ?? "Unknown drive"
+        let f = DiskFacts {
+            name: name.clone(),
+            model: model.trim().clone(),
+            size,
+            kind: if tran == "NVME" { "NVMe SSD" } else { "$tran ${if yes(d, "rota") { "hard disk" } else { "SSD / flash" }}".trim().clone() },
+            removable: yes(d, "rm"),
+            system: mounts.any { m => m.path == "/" || m.path == "/boot" },
+            mounts,
+        }
+        read_smart(map, mut f)
+        out.push(f)
+    }
+    out
+}
+
+fn walk_mounts(d: std.json.Value, mut out: Vec<Mount>) {
+    // One filesystem can be mounted many times (btrfs subvolumes): show it once, by its main path.
+    let best: Option<str> = .None
+    for m in items_of(sub(d, "mountpoints")) {
+        let .Some(p) = m.as_str() else { continue }
+        let better = if best is .Some(b) { b != "/" && (p == "/" || p.len() < b.len()) } else { true }
+        if better { best = .Some(p) }
+    }
+    if best is .Some(path) { out.push(Mount { path, fs: text_in(d, "fstype"), size: whole_in(d, "fssize"), used: whole_in(d, "fsused") }) }
+    for c in items_of(sub(d, "children")) { walk_mounts(c, mut out) }
+}
+
+fn hours_text(h: u64) -> str { "${thousands(h)} h (${h / 24} days)" }
+
+/// Drive health through UDisks2, which reads SMART as root on our behalf.
+fn read_smart(map: std.json.Value, mut f: DiskFacts) needs { std.sys.Process } {
+    if !map.is_object() { f.no_smart = "Drive health needs UDisks2, which isn't running."; return }
+    let block = sub(sub(map, "/org/freedesktop/UDisks2/block_devices/${f.name}"), "org.freedesktop.UDisks2.Block")
+    let silent = "This drive doesn't report its health."
+    let .Some(drive) = bus(block, "Drive").as_str() else { f.no_smart = silent; return }
+    let d = sub(map, drive)
+    let n = sub(d, "org.freedesktop.UDisks2.NVMe.Controller")
+    let a = sub(d, "org.freedesktop.UDisks2.Drive.Ata")
+    let nvme = n.is_object()
+    if !nvme && !(a.is_object() && (bus(a, "SmartSupported").as_bool() ?? false)) { f.no_smart = silent; return }
+    let from = if nvme { n } else { a }
+    if (bus(from, "SmartUpdated").as_u64() ?? 0) == 0 { f.no_smart = "The drive hasn't reported its health yet."; return }
+    let rows: Vec<(str, str)> = []
+    let kelvin = bus(from, "SmartTemperature").as_f64() ?? 0.0
+    if nvme {
+        let warn: Vec<str> = []
+        for w in items_of(bus(n, "SmartCriticalWarning")) { if w.as_str() is .Some(s) { warn.push(s) } }
+        f.healthy = .Some(warn.is_empty())
+        rows.push(("Health", if warn.is_empty() { "Good" } else { "Warning: ${std.text.join(warn, ", ")}" }))
+        rows.push(("Powered on", hours_text(bus(n, "SmartPowerOnHours").as_u64() ?? 0)))
+        if kelvin > 0.0 { rows.push(("Temperature", "${fixed(kelvin - 273.15, 0)} °C")) }
+        if bus(n, "NVMeRevision").as_str() is .Some(r) { rows.push(("NVMe version", r)) }
+        // Wear, spare blocks and unsafe shutdowns come from a separate call.
+        let more = json_of(["busctl", "--json=short", "call", "org.freedesktop.UDisks2", drive, "org.freedesktop.UDisks2.NVMe.Controller", "SmartGetAttributes", "a{sv}", "0"])
+        let x = try { sub(more, "data").at(0)? } catch { NotFound {} => .Null }
+        if bus(x, "percent_used").as_u64() is .Some(p) { rows.push(("Wear", "$p% of rated life used")) }
+        if bus(x, "avail_spare").as_u64() is .Some(p) { rows.push(("Spare blocks", "$p%")) }
+        if bus(x, "total_data_written").as_u64() is .Some(b) { rows.push(("Written in its life", bytes_text(b))) }
+        if bus(x, "total_data_read").as_u64() is .Some(b) { rows.push(("Read in its life", bytes_text(b))) }
+        if bus(x, "power_cycles").as_u64() is .Some(b) { rows.push(("Power cycles", thousands(b))) }
+        if bus(x, "unsafe_shutdowns").as_u64() is .Some(b) { rows.push(("Unsafe shutdowns", thousands(b))) }
+        if bus(x, "media_errors").as_u64() is .Some(b) { rows.push(("Media errors", thousands(b))) }
+    } else {
+        let failing = bus(a, "SmartFailing").as_bool() ?? false
+        f.healthy = .Some(!failing)
+        rows.push(("Health", if failing { "Failing: back up now" } else { "Good" }))
+        rows.push(("Powered on", hours_text((bus(a, "SmartPowerOnSeconds").as_u64() ?? 0) / 3600)))
+        if kelvin > 0.0 { rows.push(("Temperature", "${fixed(kelvin - 273.15, 0)} °C")) }
+        if bus(a, "SmartNumBadSectors").as_i64() is .Some(b) { if b >= 0 { rows.push(("Bad sectors", "$b")) } }
+    }
+    f.smart = rows
+}
+
+// ---------------------------------------------------------------------------
+// Network
+// ---------------------------------------------------------------------------
+
+fn net_facts() -> Vec<NetFacts> needs { Host } {
+    let links = items_of(json_of(["ip", "-j", "addr"]))
+    let out: Vec<NetFacts> = []
+    for name in names_in("/sys/class/net") {
+        if name == "lo" { continue }
+        let d = join("/sys/class/net", name)
+        let state = line_of(join(d, "operstate")) ?? ""
+        let n = NetFacts {
+            name: name.clone(),
+            mac: line_of(join(d, "address")) ?? "",
+            up: state == "up" || state == "unknown",
+            driver: link_name(join(d, "device/driver")) ?? "",
+            kind: if exists(join(d, "wireless")) || exists(join(d, "phy80211")) { "Wi-Fi" }
+                else if name.starts_with("tailscale") || name.starts_with("wg") || name.starts_with("tun") { "VPN" }
+                else if exists(join(d, "bridge")) { "Bridge" }
+                else if name.starts_with("veth") { "Container" }
+                else if exists(join(d, "device")) { "Ethernet" }
+                else { "Virtual" },
+        }
+        // Adapters that are down report -1.
+        if number_in(join(d, "speed")) is .Some(s) {
+            if s >= 1000 { n.speed = .Some("${short_number(s.to_f64() / 1000.0)} Gbit/s") } else if s > 0 { n.speed = .Some("$s Mbit/s") }
+        }
+        for l in links {
+            if text_in(l, "ifname") != name { continue }
+            for a in items_of(sub(l, "addr_info")) {
+                if text_in(a, "family") == "inet" { n.ipv4.push(text_in(a, "local")) } else { n.ipv6.push(text_in(a, "local")) }
+            }
+        }
+        if n.kind == "Wi-Fi" { n.wifi = wifi(name) }
+        out.push(n)
+    }
+    out
+}
+
+/// "2.5", but "10" rather than "10.0".
+fn short_number(v: f64) -> str {
+    let s = fixed(v, 1)
+    if s.ends_with(".0") { fixed(v, 0) } else { s }
+}
+
+fn wifi(dev: str) -> Vec<(str, str)> needs { std.sys.Process } {
+    let text = try { run(["iw", "dev", dev.clone(), "link"])? } catch { Failure { .. } => return [] }
+    wifi_rows(text)
+}
+
+fn wifi_rows(text: str) -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = []
+    for l in text.lines_views() {
+        let .Some((k, rest)) = cut(l.trim(), ":") else { continue }
+        let x = rest.trim().clone()
+        let first = (x.split(" "))[0].clone()
+        match k {
+            "SSID" => v.push(("Network", x))
+            "freq" => {
+                let f = parse_real(x) ?? 0.0
+                let band = if f < 3000.0 { "2.4 GHz" } else if f < 5925.0 { "5 GHz" } else { "6 GHz" }
+                v.push(("Band", "$band (${fixed(f.to_f64(), 0)} MHz)"))
+            }
+            "signal" => {
+                let s = parse_real(first) ?? -100.0
+                v.push(("Signal", "$x (${if s >= -55.0 { "excellent" } else if s >= -67.0 { "good" } else if s >= -75.0 { "fair" } else { "weak" }})"))
+            }
+            "tx bitrate" => v.push(("Send link speed", "$first Mbit/s"))
+            "rx bitrate" => v.push(("Receive link speed", "$first Mbit/s"))
+            _ => {}
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Everything, in sections
+// ---------------------------------------------------------------------------
+
+/// "root (sudo: alice)" when started through sudo, pkexec or doas.
+pub fn running_as(vars: Vars) -> str needs { std.sys.Fs, std.sys.Process } {
+    let me = user_name(own_uid())
+    if vars.get("SUDO_USER") is .Some(u) { return "$me (sudo: $u)" }
+    if vars.get("PKEXEC_UID") is .Some(u) { return "$me (pkexec: ${if parse_number(u) is .Some(n) { user_name(n.to_u32()) } else { u }})" }
+    if vars.get("DOAS_USER") is .Some(u) { return "$me (doas: $u)" }
+    me
+}
+
+/// The user this program acts as.
+pub fn own_uid() -> u32 needs { std.sys.Fs } {
+    // The real, effective, saved and file system user.
+    let ids = numbers(value_of(read("/proc/self/status") ?? "", "Uid:") ?? "")
+    if ids.len() > 1 { ids[1].to_u32() } else { 0 }
+}
+
+fn quoted_value(text: str, key: str) -> Option<str> {
+    if value_of(text, "$key=") is .Some(v) { .Some(v.replace("\"", "")) } else { .None }
+}
+
+fn board_text(name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(v) = line_of("/sys/class/dmi/id/$name") else { return .None }
+    if v.is_empty() || v.contains("O.E.M") || v == "Default string" || v == "System Product Name" { .None } else { .Some(v) }
+}
+
+fn add(mut v: Vec<Section>, title: str, rows: Vec<(str, Option<str>)>) {
+    let kept: Vec<(str, str)> = []
+    for (k, x) in rows { if x is .Some(s) { kept.push((k.clone(), s.clone())) } }
+    if !kept.is_empty() { v.push(Section { title: title.clone(), rows: kept }) }
+}
+
+/// What the firmware table says, or why it can't be read.
+fn locked(m: MemoryFacts, move value: Option<str>) -> Option<str> {
+    if m.denied { .Some("Access restricted (see docs/linux-permissions.md)") } else if m.missing { .None } else { value }
+}
+
+fn size_of(v: Option<u64>) -> Option<str> { if v is .Some(b) { .Some(bytes_text(b)) } else { .None } }
+
+fn sections(f: Facts, vars: Vars) -> Vec<Section> needs { Host } {
+    let os = read("/etc/os-release") ?? ""
+    let v: Vec<Section> = []
+    add(mut v, "System", [
+        ("Computer name", line_of("/proc/sys/kernel/hostname")),
+        ("Operating system", quoted_value(os, "PRETTY_NAME")),
+        ("Version", or_else(quoted_value(os, "VERSION_ID"), quoted_value(os, "BUILD_ID"))),
+        ("Kernel", line_of("/proc/sys/kernel/osrelease")),
+        ("Architecture", .Some(machine())),
+        ("Desktop", vars.get("XDG_CURRENT_DESKTOP")),
+        ("Session", vars.get("XDG_SESSION_TYPE")),
+        ("Shell", vars.get("SHELL")),
+        ("Service manager", .Some(init_system().name())),
+        ("Running as", .Some(running_as(vars))),
+    ])
+    let c = f.cpu
+    let instructions: Option<str> = if c.features.is_empty() { .None } else { .Some(std.text.join(c.features, ", ")) }
+    add(mut v, "Processor", [
+        ("Model", .Some(c.model.clone())),
+        ("Sockets", .Some("${c.sockets}")),
+        ("Cores", .Some("${c.cores}")),
+        ("Logical processors", .Some("${c.threads}")),
+        ("L1 cache", size_of(c.l1)),
+        ("L2 cache", size_of(c.l2)),
+        ("L3 cache", size_of(c.l3)),
+        ("Virtualization", .Some(c.virtualization.clone())),
+        ("Virtual machine", .Some(c.hypervisor.clone() ?? "No")),
+        ("Instructions", instructions),
+    ])
+    let m = f.memory
+    let first: Option<MemoryModule> = if m.modules.is_empty() { .None } else { .Some(m.modules[0].clone()) }
+    let installed: Option<str> = .None
+    if value_of(read("/proc/meminfo") ?? "", "MemTotal:") is .Some(x) {
+        let n = numbers(x)
+        if !n.is_empty() { installed = .Some("${bytes_text(n[0] * 1024)} usable") }
+    }
+    add(mut v, "Memory", [
+        ("Installed", installed),
+        ("Type", locked(m, if first is .Some(x) { .Some(x.kind.clone()) } else { .None })),
+        ("Speed", locked(m, if first is .Some(x) { .Some("${x.speed} MT/s") } else { .None })),
+        ("Form factor", locked(m, if first is .Some(x) { .Some(x.form.clone()) } else { .None })),
+        ("Slots used", locked(m, .Some("${m.modules.len()} of ${m.slots}"))),
+    ])
+    for i in 0..m.modules.len() {
+        let x = m.modules[i].clone()
+        add(mut v, "Memory module ${i + 1}", [("Slot", .Some(x.slot)), ("Size", .Some(bytes_text(x.size))), ("Maker", .Some(x.maker)), ("Part number", .Some(x.part))])
+    }
+    add(mut v, "Motherboard and firmware", [
+        ("Computer maker", board_text("sys_vendor")),
+        ("Computer model", board_text("product_name")),
+        ("Board maker", board_text("board_vendor")),
+        ("Board", board_text("board_name")),
+        ("BIOS maker", board_text("bios_vendor")),
+        ("BIOS version", board_text("bios_version")),
+        ("BIOS date", board_text("bios_date")),
+        ("Boot mode", .Some(if exists("/sys/firmware/efi") { "UEFI" } else { "Legacy BIOS" })),
+        ("Secure Boot", secure_boot()),
+    ])
+    let reader = GpuSampler.open()
+    let gpus = reader.sample(.None)
+    for i in 0..gpus.len() {
+        let g = gpus[i].clone()
+        add(mut v, "Graphics $i", [("Model", .Some(g.name)), ("Driver", .Some(g.driver)), ("Dedicated memory", size_of(g.vram_total)), ("Shared memory", size_of(g.shared_total))])
+    }
+    for d in names_in("/sys/class/drm") {
+        let dir = join("/sys/class/drm", d)
+        if (line_of(join(dir, "status")) ?? "") != "connected" { continue }
+        let mode: Option<str> = .None
+        if line_of(join(dir, "modes")) is .Some(m) { let l = m.lines(); if !l.is_empty() { mode = .Some(l[0].clone()) } }
+        let name = if cut(d, "-") is .Some((_, x)) { x } else { "" }
+        add(mut v, "Display $name", [("Largest mode", mode)])
+    }
+    for d in f.disks {
+        add(mut v, "Drive ${d.name}", [("Model", .Some(d.model.clone())), ("Capacity", .Some(bytes_text(d.size))), ("Type", .Some(d.kind.clone()))])
+    }
+    v
+}
+
+fn secure_boot() -> Option<str> needs { std.sys.Fs } {
+    let dir = "/sys/firmware/efi/efivars"
+    let .Some(n) = names_in(dir).find({ x => x.starts_with("SecureBoot-") }) else { return .None }
+    let b = try { std.sys.Fs.read(join(dir, n))? } catch { std.sys.IoError { .. } => return .None }
+    .Some(if !b.is_empty() && b[b.len() - 1] == 1 { "On" } else { "Off" })
+}

@@ -1,0 +1,151 @@
+/// The program: reads the command line and starts what it asks for.
+namespace tlig
+
+const HELP: str = r"TLIG Benchmark: system monitor, flight recorder and benchmark
+
+Usage: tlig-benchmark [OPTION] [RECORDING]
+
+  RECORDING              open a .tligtrace recording
+  --page NAME            open on a page, for example --page Processes
+  --popout               open only the small popout window
+  --screensaver          start in the screensaver
+  --tray                 run only the notification area icon
+  --bench [PARTS]        run benchmarks here and print the results
+                         PARTS: cpu1,cpuN,memory,disk,gpu (default: all)
+      --folder PATH      disk to test with --bench
+      --json             print --bench results as JSON
+  --json                 print one snapshot of every reading as JSON
+  --record SECONDS       record without a window, then print the file name
+  -h, --help             show this
+  -V, --version          show the version
+"
+
+const OPTIONS: [str; 12] = ["--page", "--popout", "--screensaver", "--tray", "--bench", "--folder", "--json", "--record", "-h", "--help", "-V", "--version"]
+
+/// Everything a part of the program may use, with the services that need C libraries.
+pub bundle Whole = { std.sys.Host, Kernel, Compute, DiskAccess, std.tasks.Tasks, std.os.Libc, ui.WindowHost, Secure }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let vars = Vars.load()
+    let direct = direct_flag()
+    provide { std.Unsafe } { provide { Raw, Nvml, Wgpu, RawDisk, Sock, std.os.Libc, ui.WindowHost, ui.WaylandHost, Panels, RawNet, Looked, std.tasks.PoolTasks } { provide { Kernel.Live, Compute.Live, DiskAccess.Live(direct), Wire.Live, Secure.Live } {
+        try {
+            // A phone that goes away in the middle of an answer must not end the program.
+            std.sys.Process.ignore_sigpipe()
+            start(args, vars)?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("$BIN: ${e.message}")
+                1
+            }
+        }
+    } } }
+}
+
+/// The word after an option, unless it is another option.
+fn option_value(args: Vec<str>, name: str) -> Option<str> {
+    let .Some(i) = args.find_index({ a => a == name }) else { return .None }
+    if i + 1 >= args.len() || args[i + 1].starts_with("--") { return .None }
+    .Some(args[i + 1].clone())
+}
+
+fn has(args: Vec<str>, name: str) -> bool { args.any({ a => a == name }) }
+
+fn start(args: Vec<str>, vars: Vars) needs { Whole, Wire, Panels, ui.WaylandHost } fails { Failure } {
+    if args.len() == 3 && args[0] == CHOOSE_FLAG { return choose_main(vars, args[1], args[2])? }
+    for a in args {
+        if a.starts_with("-") && !OPTIONS.any({ o => o == a }) { fail Failure { message: "unknown option $a\n\n$HELP" } }
+    }
+    if has(args, "-h") || has(args, "--help") {
+        say(HELP.trim_end())
+    } else if has(args, "-V") || has(args, "--version") {
+        say("$BIN $VERSION")
+    } else if has(args, "--bench") {
+        bench_main(option_value(args, "--bench"), option_value(args, "--folder") ?? vars.cache(), has(args, "--json"))?
+    } else if has(args, "--record") {
+        let s = parse_double(option_value(args, "--record") ?? "") ?? 0.0
+        if !(s > 0.0 && s < 1000000.0) { fail Failure { message: "--record needs a number of seconds" } }
+        record_main(s, vars)?
+    } else if has(args, "--json") {
+        let sampler = Sampler.open()
+        let _ = sampler.sample(true)
+        std.sys.Clock.sleep(std.time.millis(1000))
+        say(pretty(std.json.encode(sampler.sample(true))))
+    } else if has(args, "--popout") {
+        popout_main(vars)
+    } else if has(args, "--tray") {
+        tray_main(vars)?
+    } else {
+        let o = Opening { saver: has(args, "--screensaver") }
+        if has(args, "--page") {
+            let name = option_value(args, "--page") ?? ""
+            let .Some(p) = page_like(name) else { fail Failure { message: "no page called ${name.lower()}" } }
+            o.page = .Some(p)
+        }
+        for f in args { if f.ends_with(".$EXTENSION") { o.recording = absolute(f) } }
+        window_main(vars, o)
+    }
+}
+
+/// Records for a while without a window.
+fn record_main(seconds: f64, vars: Vars) needs { Whole } fails { Failure } {
+    let hub = std.sync.Shared.new_mutex(Hub { interval_ms: Settings.load(vars).interval_ms })
+    let began = std.sync.Shared.with_mutex(hub, { mut h => try h.start_recording(vars.recordings()) })
+    if began is .Ok(_) {
+        scope {
+            let sampler = fork { sampling(hub) }
+            std.sys.Clock.sleep(std.time.nanos((seconds * 1000000000.0).to_u64()))
+            std.sync.Shared.with_mutex(hub, { mut h => { h.stop = true } })
+            std.tasks.Task.join_ok(move sampler)
+        }
+    }
+    let saved = std.sync.Shared.with_mutex(hub, { mut h => try h.stop_recording() })
+    std.sync.Shared.release_mutex(move hub)
+    if began is .Err(e) { fail e.clone() }
+    if saved is .Err(e) { fail e.clone() }
+    let .Ok(.Some(path)) = saved else { fail Failure { message: "The recording stopped early. Is the disk full?" } }
+    say(path)
+}
+
+/// Runs benchmarks and prints how they went.
+fn bench_main(parts: Option<str>, folder: str, json: bool) needs { Whole } fails { Failure } {
+    let groups: Vec<Group> = []
+    if parts is .Some(list) {
+        for x in list.split(",") {
+            groups.push(match x {
+                "cpu1" => .CpuSingle
+                "cpuN" => .CpuMulti
+                "memory" => .Memory
+                "disk" => .Disk
+                "gpu" => .Gpu
+                _ => fail Failure { message: "unknown benchmark part $x" }
+            })
+        }
+    } else { for g in GROUPS { groups.push(g) } }
+    let state = std.sync.Shared.new_mutex(BenchState {})
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    let report = run_bench(BenchOptions { groups, folder: folder.clone() }, state, stop)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move stop)
+    let .Some(r) = report else { fail Failure { message: "cancelled" } }
+    if json {
+        say(pretty(std.json.encode(r)))
+        return
+    }
+    for g in GROUPS {
+        let .Some(score) = r.group_score(g) else { continue }
+        say("${padded(g.name(), 34, true)}${padded(fixed(score, 0), 8, false)}")
+        for m in r.results {
+            let .Some(t) = find_test(m.id) else { continue }
+            if t.group != g { continue }
+            if m.value is .Some(v) {
+                say("  ${padded(t.name, 26, true)}${padded(fixed(v, 1), 14, false)} ${padded(t.unit, 9, true)} ±${fixed(m.spread, 1)}%")
+            } else {
+                say("  ${padded(t.name, 26, true)}${m.note}")
+            }
+        }
+    }
+    if r.total() is .Some(t) { say("\n${padded("Total score", 34, true)}${padded(fixed(t, 0), 8, false)}") }
+}

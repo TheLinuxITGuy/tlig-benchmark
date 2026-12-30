@@ -1,0 +1,78 @@
+namespace tlig
+
+fn asking(method: str, path: str, cookie: str, body: str) -> Request {
+    let b: Vec<u8> = []
+    let text: [u8] = body
+    for x in text { b.push(x) }
+    Request { method: method.clone(), path: path.clone(), cookie: cookie.clone(), agent: "Mozilla/5.0 (iPhone; CPU iPhone OS)", body: b }
+}
+
+fn code_of(d: Desk) -> str { if d.pairing is .Some(p) { p.code.clone() } else { "" } }
+
+test "pairing rules" {
+    provide { std.sys.Random.Live } {
+    let d = Desk { now: "{}" }
+    let page = "<html>"
+    assert d.answer(asking("GET", "/", "", ""), page, 1, 5.0).body == page
+    assert d.answer(asking("GET", "/api/now", "", ""), page, 1, 5.0).status.starts_with("401")
+    assert d.answer(asking("GET", "/etc/passwd", "", ""), page, 1, 5.0).status.starts_with("404")
+    // Closed until it is opened.
+    assert d.answer(asking("POST", "/api/pair", "", "{\"code\":\"AAAAAA\"}"), page, 1, 5.0).status.starts_with("403")
+    d.open_pairing(1)
+    let code = code_of(d)
+    assert code.len == 6
+    let ok = d.answer(asking("POST", "/api/pair", "", "{\"code\":\" ${code.lower()} \"}"), page, 2, 5.0)
+    assert ok.status.starts_with("200")
+    assert d.devices.len() == 1 && d.devices[0].name == "iPhone" && d.devices[0].added == 5.0
+    let cookie = ok.extra.split(" ")[1].replace(";", "")
+    // Only the hash of the key is kept.
+    assert cookie.len == 69 && !cookie.contains(d.devices[0].hash)
+    assert d.answer(asking("GET", "/api/now", "a=b; $cookie", ""), page, 3, 5.0).status.starts_with("200")
+    assert d.answer(asking("GET", "/api/now", "tlig=wrong", ""), page, 3, 5.0).status.starts_with("401")
+    // A code works once.
+    assert d.answer(asking("POST", "/api/pair", "", "{\"code\":\"$code\"}"), page, 3, 5.0).status.starts_with("403")
+    // Forgotten devices are out.
+    d.devices = []
+    assert d.answer(asking("GET", "/api/now", cookie, ""), page, 3, 5.0).status.starts_with("401")
+    // Guessing closes pairing.
+    d.open_pairing(1)
+    let second = code_of(d)
+    for _i in 0..TRIES { assert d.answer(asking("POST", "/api/pair", "", "{\"code\":\"000000\"}"), page, 2, 5.0).status.starts_with("403") }
+    assert d.answer(asking("POST", "/api/pair", "", "{\"code\":\"$second\"}"), page, 2, 5.0).status.starts_with("403")
+    // A code gets old.
+    d.open_pairing(1)
+    let third = code_of(d)
+    assert d.answer(asking("POST", "/api/pair", "", "{\"code\":\"$third\"}"), page, PAIRING_NS + 1, 5.0).status.starts_with("403")
+    assert d.devices.is_empty()
+    }
+}
+
+test "only nearby addresses" {
+    for ip in ["192.168.1.2", "10.0.0.1", "172.16.0.1", "127.0.0.1", "169.254.3.4", "100.100.1.1", "fe80::1", "fd00::1", "::1", "::ffff:192.168.0.9"] { assert nearby(std.sys.IpAddr.parse(ip)?) }
+    for ip in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "192.169.0.1", "2001:4860::1", "::ffff:8.8.8.8", "::"] { assert !nearby(std.sys.IpAddr.parse(ip)?) }
+}
+
+test "requests are read whole or not at all" {
+    let whole = "POST /api/pair HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nCookie: tlig=1\r\nUser-Agent: Android\r\n\r\nhelloGET"
+    let .Got { request, used } = read_request(whole) else { assert false; return }
+    assert request.method == "POST" && request.path == "/api/pair" && request.cookie == "tlig=1" && request.agent == "Android"
+    assert std.text.from_utf8_lossy(request.body) == "hello" && used == whole.len - 3
+    assert read_request(whole[0..60]) is .More
+    assert read_request(whole[0..whole.len - 5]) is .More
+    for bad in ["GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: 5000\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n", "x\r\n\r\n"] { assert read_request(bad) is .Bad }
+    let long: Vec<u8> = std.Vec.filled(LIMIT + 1, 65)
+    assert read_request(long) is .Bad
+}
+
+test "phones learn nothing they don't show" {
+    let text = phone_summary(made_up(3))
+    let doc = std.json.Value.parse(text)?
+    assert doc.len() == 10
+    assert !text.contains("sam") && !text.contains("--example") && !text.contains("/usr/bin")
+    assert phone_summary(Snapshot {}).contains("\"watts\":null")
+}
+
+test "names of phones" {
+    assert device_name("Mozilla/5.0 (Linux; Android 16)") == "Android"
+    assert device_name("curl") == "Browser"
+}

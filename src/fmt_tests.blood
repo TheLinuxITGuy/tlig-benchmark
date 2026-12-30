@@ -1,0 +1,60 @@
+namespace tlig
+
+test "units" {
+    assert bytes_text(0) == "0 B"
+    assert bytes_text(1536) == "2 KB"
+    assert bytes_text(3_221_225_472) == "3.00 GB"
+    assert rate_text(125000.0, true) == "1.0 Mbit/s"
+    assert temp_text(100.0, true) == "212.0 °F"
+    assert uptime_text(93784.0) == "1:02:03:04"
+    assert uptime_text(59.0) == "0:00:59"
+    assert timecode(3661.5) == "01:01:01.50"
+    assert thousands(1234567) == "1,234,567"
+    assert thousands(12) == "12"
+    assert datetime(1766498709.5, 0) == "2025-12-23 14:05:09"
+    assert datetime(-1.0, 0) == "1969-12-31 23:59:59"
+}
+
+test "every line has every language" {
+    let seen: Vec<str> = []
+    for l in LANGUAGE_TABLE.lines() {
+        if l.is_empty() || l.starts_with("#") { continue }
+        let f = l.split("\t")
+        assert f.len() == 5
+        assert f.all { x => !x.trim().is_empty() }
+        assert !seen.contains(f[0])
+        seen.push(f[0].clone())
+    }
+    assert seen.len() > 100
+    let de = Words.load("de")
+    assert de.t("Performance") == "Leistung" && de.t("Not there") == "Not there"
+    assert Words.load("xx").t("Performance") == "Performance"
+}
+
+test "one bad setting keeps the rest" {
+    let .Some(s) = Settings.parse("{\"fahrenheit\":true,\"tint\":\"Plaid\",\"text_size\":\"big\",\"bits\":true,\"unknown\":1,\"interval_ms\":1,\"sort\":{\"procs\":[\"CPU\",false]}}") else { assert false; return }
+    assert s.fahrenheit && s.bits
+    assert s.tint == .System && s.text_size == 100 && s.interval_ms == 250
+    assert s.sort.get_str("procs")? == (Pair<str, bool> { a: "CPU", b: false })
+    assert Settings.parse("nope") is .None
+    let .Some(again) = Settings.parse(pretty(std.json.encode(s))) else { assert false; return }
+    assert std.json.encode(again) == std.json.encode(s)
+}
+
+test "pretty JSON" {
+    assert pretty("{\"é\":\"日本\\\\\"}") == "{\n  \"é\": \"日本\\\\\"\n}"
+    assert pretty("{\"a\":[1,2],\"b\":{},\"c\":\"x,\\\"y\"}") == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {},\n  \"c\": \"x,\\\"y\"\n}"
+}
+
+test "app history adds up and ignores sleep" {
+    let s = Snapshot { t: 10.0, procs: [Proc { facts: ProcFacts { name: "x" }, cpu: 50.0, read_bps: .Ok(100.0), write_bps: .Ok(0.0) }] }
+    s.cpu.cores = [Core {}, Core {}]
+    let h = AppHistory {}
+    h.add(s)
+    assert h.apps.is_empty()
+    s.t = 12.0
+    h.add(s)
+    s.t = 5000.0
+    h.add(s)
+    assert h.apps.get_str("x")? == Usage { cpu_s: 2.0, read: 200.0, write: 0.0, net: 0.0 }
+}

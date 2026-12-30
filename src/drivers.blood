@@ -1,0 +1,87 @@
+/// Devices, the driver each one uses, and loaded kernel modules.
+namespace tlig
+
+pub struct Device { address: str, name: str, vendor: str, class: str, driver: str }
+
+pub struct Module {
+    name: str,
+    size: u64,
+    users: u64,
+    used_by: str,
+    /// Built outside the kernel tree, or proprietary.
+    taint: str,
+}
+
+pub struct Drivers { devices: Vec<Device> = [], modules: Vec<Module> = [] }
+
+pub fn list_drivers() -> Drivers needs { std.sys.Fs } {
+    let ids = pci_index(pci_ids())
+    let out = Drivers {}
+    for address in names_in("/sys/bus/pci/devices") {
+        let dir = "/sys/bus/pci/devices/$address"
+        let v = hex_of("$dir/vendor")
+        let d = hex_of("$dir/device")
+        out.devices.push(Device {
+            address: address.clone(),
+            name: ids.get_cloned_str("$v$d") ?? "Device $v:$d",
+            vendor: ids.get_cloned_str(v) ?? "",
+            class: device_class(hex_of("$dir/class")),
+            driver: link_name("$dir/driver") ?? "",
+        })
+    }
+    for l in (read("/proc/modules") ?? "").lines() { if parse_module(l) is .Some(m) { out.modules.push(m) } }
+    out.modules.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+fn hex_of(path: str) -> str needs { std.sys.Fs } {
+    let s = line_of(path) ?? ""
+    after(s, "0x") ?? s
+}
+
+pub fn parse_module(l: str) -> Option<Module> {
+    let f = l.split_whitespace()
+    if f.len() < 4 { return .None }
+    let .Some(size) = parse_number(f[1]) else { return .None }
+    let taint = if f.len() > 6 { f[6].replace("(", "").replace(")", "") } else { "" }
+    .Some(Module { name: f[0].clone(), size, users: parse_number(f[2]) ?? 0, used_by: f[3].trim_matches("-").trim_matches(",").replace(",", ", "), taint })
+}
+
+/// The names of vendors by their number, and of devices by both numbers.
+pub fn pci_index(ids: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    let vendor = ""
+    for l in ids.lines() {
+        // Device classes start here.
+        if l.starts_with("C ") { break }
+        if l.starts_with("#") || l.starts_with("\t\t") { continue }
+        let .Some((id, name)) = cut(l, "  ") else { continue }
+        if after(id, "\t") is .Some(d) { m.insert("$vendor$d", name) } else {
+            vendor = id.clone()
+            m.insert(id, name)
+        }
+    }
+    m
+}
+
+fn device_class(c: str) -> str {
+    match if c.len < 2 { "" } else { c[0..2].clone() } {
+        "01" => "Storage"
+        "02" => "Network"
+        "03" => "Display"
+        "04" => "Multimedia"
+        "05" => "Memory"
+        "06" => "Bridge"
+        "07" => "Communication"
+        "08" => "System"
+        "09" => "Input"
+        "0c" => "Serial bus / USB"
+        "0d" => "Wireless"
+        "10" => "Encryption"
+        "11" => "Signal processing"
+        "12" => "Accelerator"
+        _ => "Other"
+    }
+}
+
+pub fn module_info(name: str) -> str needs { std.sys.Process } fails { Failure } { run(["modinfo", "--", name.clone()])? }

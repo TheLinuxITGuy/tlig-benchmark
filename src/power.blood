@@ -1,0 +1,110 @@
+/// Power draw, batteries and frequency policy.
+namespace tlig
+
+struct Domain { name: str, path: str, max: u64, last: Option<u64> = .None }
+
+pub struct PowerSampler { domains: Vec<Domain> = [], profile: Option<str> = .None, checked: Option<u64> = .None }
+
+pub fn PowerSampler.open() -> PowerSampler needs { std.sys.Fs } {
+    let s = PowerSampler {}
+    for d in names_in("/sys/class/powercap") {
+        let dir = "/sys/class/powercap/$d"
+        if !exists("$dir/energy_uj") { continue }
+        s.domains.push(Domain { name: line_of("$dir/name") ?? d.clone(), path: "$dir/energy_uj", max: number_in("$dir/max_energy_range_uj") ?? std.u64.MAX })
+    }
+    s
+}
+
+pub fn PowerSampler.sample(mut s: PowerSampler, dt: Option<f32>, gpus: Vec<Gpu>) -> Power needs { Host } {
+    let p = Power {}
+    let denied: Option<str> = .None
+    let pending = false
+    for d in mut s.domains {
+        let cur: Option<u64> = .None
+        try { cur = parse_number(std.text.from_utf8_lossy(std.sys.Fs.read(d.path)?).trim()) } catch { e => {
+            if e.kind is .Denied || e.kind is .NotPermitted { denied = .Some(d.path.clone()) }
+        } }
+        if cur is .Some(c) {
+            let done = false
+            if d.last is .Some(l) { if dt is .Some(t) {
+                // The counter starts again after its largest value.
+                let more = if c >= l { c - l } else { gain(l, d.max) + c }
+                p.domains.push(Pair { a: d.name.clone(), b: more.to_f32() / 1000000.0 / t })
+                done = true
+            } }
+            if !done { pending = true }
+        }
+        d.last = cur
+    }
+    batteries(mut p)
+    let package: Option<f32> = .None
+    for d in p.domains { if d.a.starts_with("package") { package = .Some((package ?? 0.0) + d.b) } }
+    // On AMD chips with graphics inside, the graphics driver reports the power of the whole chip.
+    let chip: Option<f32> = .None
+    for g in gpus {
+        if chip is .None && g.driver == "amdgpu" && (g.shared_total ?? 0) > (g.vram_total ?? 0) { chip = g.watts }
+    }
+    let battery: Option<f32> = .None
+    for b in p.batteries { if b.status == "Discharging" { if b.watts is .Some(w) { battery = .Some((battery ?? 0.0) + w) } } }
+    if battery is .Some(w) { p.watts = .Ok(w); p.source = "Whole computer (battery)" }
+    else if package is .Some(w) { p.watts = .Ok(w); p.source = "CPU package (RAPL)" }
+    else if chip is .Some(w) { p.watts = .Ok(w); p.source = "Processor chip (amdgpu)" }
+    else if pending { p.watts = .Pending; p.source = "CPU package (RAPL)" }
+    else if denied is .Some(path) { p.watts = .Denied(path); p.source = "CPU package (RAPL)" }
+    let cf = "/sys/devices/system/cpu/cpu0/cpufreq"
+    p.governor = line_of("$cf/scaling_governor")
+    p.driver = line_of("$cf/scaling_driver")
+    p.preference = line_of("$cf/energy_performance_preference")
+    if number_in("/sys/devices/system/cpu/cpufreq/boost") is .Some(b) { p.boost = .Some(b == 1) }
+    else if number_in("/sys/devices/system/cpu/intel_pstate/no_turbo") is .Some(b) { p.boost = .Some(b == 0) }
+    let clock = std.sys.Clock.now()
+    if (if s.checked is .Some(at) { clock - at > 15_000_000_000 } else { true }) {
+        s.checked = .Some(clock)
+        s.profile = line_of("/sys/firmware/acpi/platform_profile")
+        if s.profile is .None && has_cmd("powerprofilesctl") {
+            if capture(["powerprofilesctl", "get"]) is .Some(name) { s.profile = .Some(name.trim()) }
+        }
+    }
+    p.profile = s.profile.clone()
+    p
+}
+
+fn batteries(mut p: Power) needs { std.sys.Fs } {
+    for name in names_in("/sys/class/power_supply") {
+        let dir = "/sys/class/power_supply/$name"
+        let kind = line_of("$dir/type") ?? ""
+        if kind == "Mains" || kind == "USB" {
+            if number_in("$dir/online") is .Some(on) { p.on_ac = .Some((p.on_ac ?? false) || on == 1) }
+            continue
+        }
+        // The scope "Device" is a mouse, keyboard or headset.
+        if kind != "Battery" || (line_of("$dir/scope") ?? "") == "Device" { continue }
+        let volts = scaled(real_in("$dir/voltage_now"), 1000000.0)
+        let design_volts = scaled(real_in("$dir/voltage_min_design"), 1000000.0)
+        if design_volts is .None { design_volts = volts }
+        let full = watt_hours(dir, "energy_full", "charge_full", design_volts)
+        let design = watt_hours(dir, "energy_full_design", "charge_full_design", design_volts)
+        let b = Battery {
+            name: line_of("$dir/model_name") ?? "",
+            percent: real_in("$dir/capacity") ?? 0.0,
+            status: line_of("$dir/status") ?? "",
+            full_wh: full,
+        }
+        if b.name.is_empty() { b.name = name.clone() }
+        if real_in("$dir/power_now") is .Some(w) { b.watts = .Some(w.abs() / 1000000.0) }
+        else if real_in("$dir/current_now") is .Some(a) { if volts is .Some(v) { b.watts = .Some(a.abs() / 1000000.0 * v) } }
+        if full is .Some(f) { if design is .Some(d) { if d > 0.0 { b.health = .Some(f / d * 100.0) } } }
+        if number_in("$dir/cycle_count") is .Some(c) { if c > 0 { b.cycles = .Some(c.to_u32()) } }
+        p.batteries.push(b)
+    }
+    // A desktop has nothing else to run from.
+    if p.on_ac is .None && p.batteries.is_empty() { p.on_ac = .Some(true) }
+}
+
+/// Watt-hours, for a battery that counts those or ampere-hours.
+fn watt_hours(dir: str, energy: str, charge: str, volts: Option<f32>) -> Option<f32> needs { std.sys.Fs } {
+    if real_in("$dir/$energy") is .Some(e) { return .Some(e / 1000000.0) }
+    let .Some(c) = real_in("$dir/$charge") else { return .None }
+    let .Some(v) = volts else { return .None }
+    .Some(c / 1000000.0 * v)
+}

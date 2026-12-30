@@ -1,0 +1,690 @@
+/// The benchmarks. Every test measures work done per second (or time per access), repeats several
+/// rounds and reports the median, with the spread. docs/benchmarks.md explains each one and how
+/// scores are worked out.
+namespace tlig
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Group { CpuSingle, CpuMulti, Memory, Disk, Gpu }
+
+pub const GROUPS: [Group; 5] = [.CpuSingle, .CpuMulti, .Memory, .Disk, .Gpu]
+
+pub fn Group.name(g: Group) -> str {
+    match g { .CpuSingle => "CPU, one core", .CpuMulti => "CPU, all cores", .Memory => "Memory", .Disk => "Disk", .Gpu => "Graphics" }
+}
+
+pub struct Test {
+    id: str,
+    group: Group,
+    name: str,
+    unit: str,
+    /// This result scores 1000 points.
+    reference: f64,
+    lower_is_better: bool = false,
+}
+
+/// Measured on a 2022 eight-core mobile processor with an NVMe drive. Fixed for good from the
+/// first release: changing one would make old results lie.
+pub const TESTS: [Test; 18] = [
+    Test { id: "cpu1.int", group: .CpuSingle, name: "Integer (prime sieve)", unit: "Mnum/s", reference: 3600.0 },
+    Test { id: "cpu1.float", group: .CpuSingle, name: "Floating point (n-body)", unit: "Msteps/s", reference: 27.0 },
+    Test { id: "cpu1.hash", group: .CpuSingle, name: "Hashing (SHA-256)", unit: "MB/s", reference: 2200.0 },
+    Test { id: "cpu1.deflate", group: .CpuSingle, name: "Compression (Deflate)", unit: "MB/s", reference: 115.0 },
+    Test { id: "cpuN.int", group: .CpuMulti, name: "Integer (prime sieve)", unit: "Mnum/s", reference: 26500.0 },
+    Test { id: "cpuN.float", group: .CpuMulti, name: "Floating point (n-body)", unit: "Msteps/s", reference: 210.0 },
+    Test { id: "cpuN.hash", group: .CpuMulti, name: "Hashing (SHA-256)", unit: "MB/s", reference: 31000.0 },
+    Test { id: "cpuN.deflate", group: .CpuMulti, name: "Compression (Deflate)", unit: "MB/s", reference: 1050.0 },
+    Test { id: "mem.read", group: .Memory, name: "Read", unit: "GB/s", reference: 40.0 },
+    Test { id: "mem.write", group: .Memory, name: "Write", unit: "GB/s", reference: 20.0 },
+    Test { id: "mem.copy", group: .Memory, name: "Copy", unit: "GB/s", reference: 21.0 },
+    Test { id: "mem.latency", group: .Memory, name: "Latency (random access)", unit: "ns", reference: 133.0, lower_is_better: true },
+    Test { id: "disk.write", group: .Disk, name: "Sequential write", unit: "MB/s", reference: 3400.0 },
+    Test { id: "disk.read", group: .Disk, name: "Sequential read", unit: "MB/s", reference: 3700.0 },
+    // Reads first: random writes leave the file in pieces and the drive busy tidying up.
+    Test { id: "disk.randread", group: .Disk, name: "Random read, 4 KB", unit: "IOPS", reference: 19000.0 },
+    Test { id: "disk.randwrite", group: .Disk, name: "Random write, 4 KB", unit: "IOPS", reference: 34000.0 },
+    Test { id: "gpu.flops", group: .Gpu, name: "Compute (32-bit float)", unit: "GFLOPS", reference: 3300.0 },
+    Test { id: "gpu.copy", group: .Gpu, name: "Memory copy", unit: "GB/s", reference: 39.0 },
+]
+
+/// Tests of the releases written in Rust, whose compressor was slower. Their saved results keep
+/// the reference they were measured against.
+const RETIRED: [Test; 2] = [
+    Test { id: "cpu1.zip", group: .CpuSingle, name: "Compression (Deflate)", unit: "MB/s", reference: 23.0 },
+    Test { id: "cpuN.zip", group: .CpuMulti, name: "Compression (Deflate)", unit: "MB/s", reference: 210.0 },
+]
+
+pub fn find_test(id: str) -> Option<Test> {
+    for t in TESTS { if t.id == id { return .Some(t.clone()) } }
+    for t in RETIRED { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Measurement {
+    id: str,
+    value: Option<f64> = .None,
+    /// Half the gap between the best and worst round, in percent of the median.
+    spread: f64 = 0.0,
+    note: str = "",
+}
+
+pub fn Measurement.score(m: Measurement) -> Option<f64> {
+    let .Some(t) = find_test(m.id) else { return .None }
+    let .Some(v) = m.value else { return .None }
+    if v <= 0.0 { return .None }
+    .Some((if t.lower_is_better { t.reference / v } else { v / t.reference }) * 1000.0)
+}
+
+@derive(std.Json)
+pub struct Report {
+    when: f64 = 0.0,
+    version: str = "",
+    cpu: str = "",
+    gpu: str = "",
+    disk: str = "",
+    /// Conditions that change results, such as the power profile.
+    conditions: str = "",
+    results: Vec<Measurement> = [],
+}
+
+/// Geometric mean: no single test can dominate the score.
+fn geomean(v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() { return .None }
+    let s = 0.0
+    for x in v { s += std.f64.ln(x) }
+    .Some(std.f64.exp(s / v.len().to_f64()))
+}
+
+pub fn Report.group_score(r: Report, g: Group) -> Option<f64> {
+    let v: Vec<f64> = []
+    for m in r.results {
+        let .Some(t) = find_test(m.id) else { continue }
+        if t.group == g { if m.score() is .Some(s) { v.push(s) } }
+    }
+    geomean(v)
+}
+
+/// Only when all five parts ran, so totals are always comparable.
+pub fn Report.total(r: Report) -> Option<f64> {
+    let v: Vec<f64> = []
+    for g in GROUPS { if r.group_score(g) is .Some(s) { v.push(s) } else { return .None } }
+    geomean(v)
+}
+
+pub fn Report.csv(r: Report) -> str {
+    let s = "part,test,value,unit,spread_percent,score,note\n"
+    for m in r.results {
+        let .Some(t) = find_test(m.id) else { continue }
+        let value = if m.value is .Some(v) { fixed(v, 2) } else { "" }
+        let score = if m.score() is .Some(v) { fixed(v, 2) } else { "" }
+        s.push("\"${t.group.name()}\",\"${t.name}\",$value,${t.unit},${fixed(m.spread, 1)},$score,\"${m.note.replace("\"", "'")}\"\n")
+    }
+    s
+}
+
+fn bench_path(vars: Vars) -> str { join(vars.data(), "benchmarks.json") }
+
+pub fn bench_history(vars: Vars) -> Vec<Report> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<Report>>(read(bench_path(vars)) ?? "[]")? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn save_bench_history(vars: Vars, h: Vec<Report>) needs { std.sys.Fs } fails { Failure } {
+    try { write_atomic(bench_path(vars), pretty(std.json.encode(h)))? } catch { e => fail Failure.io("Couldn't save the results", e) }
+}
+
+/// What a running benchmark tells whoever waits for it.
+pub struct BenchState { done: u64 = 0, total: u64 = 0, now: str = "", results: Vec<Measurement> = [] }
+
+pub struct BenchOptions {
+    groups: Vec<Group>,
+    folder: str,
+    disk_bytes: u64 = 1_073_741_824,
+    /// Length of one round in nanoseconds.
+    round: u64 = 500_000_000,
+    rounds: u64 = 5,
+}
+
+pub fn stopped(stop: std.sync.Shared<std.sync.Atomic<u64>>) -> bool { stop.with { a => a.load(.Relaxed) != 0 } }
+
+pub bundle BenchHost = { Host, Compute, DiskAccess, std.tasks.Tasks }
+
+/// Nothing when it was stopped.
+pub fn run_bench(o: BenchOptions, state: std.sync.Shared<std.sync.Mutex<BenchState>>, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Option<Report> needs { BenchHost } {
+    let tests: Vec<Test> = []
+    for t in TESTS { if o.groups.contains(t.group) { tests.push(t.clone()) } }
+    state.with_mutex { mut s => { s = BenchState { total: tests.len() } } }
+    let r = Report { when: now(), version: VERSION }
+    let gpu: Option<Result<GpuDevice, Failure>> = .None
+    // One disk test or none, and why there is none.
+    let disk: Vec<DiskTest> = []
+    let disk_error = ""
+    let threads = std.num.max(cpu_count(), 1)
+    let stopped_early = false
+    for t in tests {
+        if stopped(stop) { stopped_early = true; break }
+        state.with_mutex { mut s => { s.now = "${t.group.name()}: ${t.name}" } }
+        let n = if t.id.starts_with("cpuN") { threads } else { 1 }
+        let work = t.id.split(".")[1].clone()
+        let m = Measurement { id: t.id.clone() }
+        let rates: Vec<f64> = []
+        match t.group {
+            .CpuSingle | .CpuMulti => { rates = cpu_test(work, n, o, stop) }
+            .Memory => { rates = if work == "latency" { latency_test(o, stop) } else { memory_test(work, std.num.min(threads, 8), o, stop) } }
+            .Disk => {
+                if disk.is_empty() && disk_error.is_empty() {
+                    try { disk.push(DiskTest.open(o.folder, o.disk_bytes)?) } catch { e => { disk_error = e.message.clone() } }
+                }
+                m.note = disk_error.clone()
+                if !disk.is_empty() {
+                    if !disk[0].direct { m.note = "This filesystem has no direct access, so caching may help the result." }
+                    try { rates = disk[0].run(work, stop)? } catch { e => { m.note = e.message.clone() } }
+                }
+            }
+            .Gpu => {
+                if gpu is .None { gpu = .Some(try Compute.open()) }
+                match gpu {
+                    .Some(.Ok(g)) => {
+                        r.gpu = g.name.clone()
+                        if g.software { m.note = "No GPU driver: this ran on the processor." }
+                        try { rates = gpu_test(g, work, o, stop)? } catch { e => { m.note = e.message.clone() } }
+                    }
+                    .Some(.Err(e)) => { m.note = e.message.clone() }
+                    .None => ()
+                }
+            }
+        }
+        if stopped(stop) { stopped_early = true; break }
+        summarize(mut m, rates)
+        r.results.push(m.clone())
+        state.with_mutex { mut s => { s.results.push(m.clone()); s.done += 1 } }
+    }
+    for d in disk { d.close() }
+    if stopped_early { .None } else { .Some(r) }
+}
+
+/// How many processors this program may use.
+pub fn cpu_count() -> u64 needs { std.sys.Fs } { affinity_of("self").len() }
+
+fn affinity_of(pid: str) -> Vec<u64> needs { std.sys.Fs } { cpu_list(value_of(read("/proc/$pid/status") ?? "", "Cpus_allowed_list:") ?? "") }
+
+/// Fills in the median and the spread.
+pub fn summarize(mut m: Measurement, rates: Vec<f64>) {
+    let v = rates.filter { x => std.f64.is_finite(x) && x > 0.0 }
+    if v.is_empty() { return }
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let mid = v.len() / 2
+    let median = if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 }
+    m.value = .Some(median)
+    m.spread = (v[v.len() - 1] - v[0]) / 2.0 / median * 100.0
+}
+
+/// Something that does one unit of work each time it is asked.
+trait Work {
+    fn prepare(i: u64, words: u64) -> Self
+    fn once(mut w: Self)
+}
+
+/// One thread's part of `throughput`.
+fn repeat<W: Work + std.Storable>(i: u64, words: u64, n: u64, o: BenchOptions, stop: std.sync.Shared<std.sync.Atomic<u64>>, ready: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<f64> needs { std.sys.Clock } {
+    let w = Work.prepare<W>(i, words)
+    // Warm up caches and clock speed.
+    w.once()
+    let rates: Vec<f64> = []
+    for r in 0..o.rounds {
+        // All threads start a round together.
+        let _ = ready.with { a => a.fetch_add(1, .Relaxed) }
+        while ready.with({ a => a.load(.Relaxed) }) < n * (r + 1) { std.sys.Clock.sleep(std.time.nanos(20000)) }
+        let start = std.sys.Clock.now()
+        let units: u64 = 0
+        let spent: u64 = 0
+        while spent < o.round && !stopped(stop) {
+            w.once()
+            units += 1
+            spent = std.sys.Clock.now() - start
+        }
+        rates.push(if spent > 0 { units.to_f64() / spent.to_f64() * 1000000000.0 } else { 0.0 })
+    }
+    rates
+}
+
+/// Runs a unit of work over and over on `n` threads at once. Returns units per second across all
+/// threads, for each round.
+fn throughput<W: Work + std.Storable>(n: u64, o: BenchOptions, stop: std.sync.Shared<std.sync.Atomic<u64>>, words: u64) -> Vec<f64> needs { std.tasks.Tasks, std.sys.Clock } {
+    let rounds = o.rounds
+    let ready = std.sync.Shared.new_atomic<u64>(0)
+    let each = std.tasks.run_workers(n) { i => repeat<W>(i, words, n, o, stop, ready) }
+    std.sync.Shared.release_atomic(move ready)
+    std.Vec.from_fn(rounds) { r => each.fold(0.0) { all, x => all + x[r] } }
+}
+
+fn times(move v: Vec<f64>, by: f64) -> Vec<f64> { v.map { x => x * by } }
+
+const SIEVE: u64 = 1 << 18
+const HASHED: u64 = 1 << 18
+const ZIPPED: u64 = 1 << 17
+
+struct Sieve { list: Vec<u8> }
+impl Work for Sieve {
+    fn prepare(_i: u64, _words: u64) -> Self { Sieve { list: std.Vec.zeroed_u8(SIEVE / 2) } }
+    fn once(mut w: Self) { let _ = primes(mut w.list).black_box() }
+}
+
+struct Orbits { b: [[f64; 7]; 5] }
+impl Work for Orbits {
+    fn prepare(_i: u64, _words: u64) -> Self { Orbits { b: bodies() } }
+    fn once(mut w: Self) {
+        for _ in 0..1000 { nbody(mut w.b) }
+        let _ = w.b[0][0].black_box()
+    }
+}
+
+struct Hashing { data: Vec<u8> }
+impl Work for Hashing {
+    fn prepare(i: u64, _words: u64) -> Self { Hashing { data: noise(HASHED, i) } }
+    fn once(mut w: Self) {
+        let h = std.crypto.Sha256.new()
+        h.update(w.data)
+        let d = h.finish()
+        let _ = d[0].black_box()
+    }
+}
+
+struct Zipping { data: Vec<u8>, out: Vec<u8> = [] }
+impl Work for Zipping {
+    fn prepare(i: u64, _words: u64) -> Self { Zipping { data: prose(ZIPPED, i) } }
+    fn once(mut w: Self) {
+        w.out.clear()
+        std.compress.deflate.deflate_level_into(w.data, 6, mut w.out)
+        let _ = w.out.len().black_box()
+    }
+}
+
+fn cpu_test(work: str, n: u64, o: BenchOptions, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<f64> needs { std.tasks.Tasks, std.sys.Clock } {
+    match work {
+        "int" => times(throughput<Sieve>(n, o, stop, 0), SIEVE.to_f64() / 1000000.0)
+        "float" => times(throughput<Orbits>(n, o, stop, 0), 1000.0 / 1000000.0)
+        "hash" => times(throughput<Hashing>(n, o, stop, 0), HASHED.to_f64() / 1000000.0)
+        _ => times(throughput<Zipping>(n, o, stop, 0), ZIPPED.to_f64() / 1000000.0)
+    }
+}
+
+/// The sieve of Eratosthenes over odd numbers; returns how many primes it found.
+pub fn primes(mut sieve: Vec<u8>) -> u64 {
+    let s = sieve.view_of_mut()
+    let len = s.len
+    for i in 0..len { s[i] = 1 }
+    let n = len * 2
+    let i: u64 = 3
+    while i * i < n {
+        if s[i / 2] == 1 {
+            let j = i * i / 2
+            while j < len {
+                s[j] = 0
+                j += i
+            }
+        }
+        i += 2
+    }
+    // Position 0 stands for 2.
+    let found: u64 = 0
+    for k in 0..len { found += s[k].to_u64() }
+    found
+}
+
+/// The sun and the four giant planets: x y z vx vy vz mass.
+pub fn bodies() -> [[f64; 7]; 5] {
+    let b: [[f64; 7]; 5] = [
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [4.8414, -1.1603, -0.1036, 0.00166, 0.0077, -0.000069, 0.000955],
+        [8.3434, 4.1248, -0.4035, -0.00277, 0.005, 0.000023, 0.000286],
+        [12.8944, -15.1112, -0.2233, 0.00296, 0.00238, -0.00003, 0.0000437],
+        [15.3797, -25.9193, 0.1793, 0.00268, 0.00163, -0.000095, 0.0000515],
+    ]
+    for i in 0..5 {
+        for k in 3..6 { b[i][k] = b[i][k] * 365.24 }
+        b[i][6] = b[i][6] * 4.0 * std.f64.PI * std.f64.PI
+    }
+    b
+}
+
+const STEP: f64 = 0.001
+
+pub fn nbody(mut b: [[f64; 7]; 5]) {
+    for i in 0..5 {
+        for j in i + 1..5 {
+            let x = b[i][0] - b[j][0]
+            let y = b[i][1] - b[j][1]
+            let z = b[i][2] - b[j][2]
+            let r2 = x * x + y * y + z * z + 0.000000001
+            let mag = STEP / (r2 * r2.sqrt())
+            let mi = b[i][6] * mag
+            let mj = b[j][6] * mag
+            b[i][3] = b[i][3] - x * mj
+            b[i][4] = b[i][4] - y * mj
+            b[i][5] = b[i][5] - z * mj
+            b[j][3] = b[j][3] + x * mi
+            b[j][4] = b[j][4] + y * mi
+            b[j][5] = b[j][5] + z * mi
+        }
+    }
+    for i in 0..5 {
+        for k in 0..3 { b[i][k] = b[i][k] + STEP * b[i][k + 3] }
+    }
+}
+
+/// xorshift64*
+@overflow(wrap)
+fn next_random(mut s: u64) -> u64 {
+    s = s ^ (s >> 12)
+    s = s ^ (s << 25)
+    s = s ^ (s >> 27)
+    s * 0x2545_F491_4F6C_DD1D
+}
+
+@overflow(wrap)
+pub fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let s = (seed * 0x9E37_79B9_7F4A_7C15) | 1
+    let v = std.Vec.with_capacity_u8(n + 8)
+    while v.len() < n { v.push_u64_le(next_random(mut s)) }
+    v.truncate(n)
+    v
+}
+
+/// Words in random order: compresses about as well as real text.
+pub fn prose(n: u64, seed: u64) -> Vec<u8> {
+    let words: [str; 24] = [
+        "linux ", "kernel ", "driver ", "the ", "a ", "of ", "process ", "memory ", "scheduler ", "and ", "to ", "in ",
+        "system ", "benchmark ", "file ", "0x7f", "1024 ", "\n", "return ", "struct ", "network ", "if ", "graph ", "is ",
+    ]
+    let s = seed + 77
+    let v = std.Vec.with_capacity_u8(n + 16)
+    while v.len() < n { v.push_str(words[(next_random(mut s) >> 32) % 24]) }
+    v.truncate(n)
+    v
+}
+
+/// Far bigger than any cache, split between the threads.
+const MEMORY_BYTES: u64 = 512 << 20
+
+struct Reading8 { a: Vec<u64> }
+impl Work for Reading8 {
+    fn prepare(i: u64, words: u64) -> Self { Reading8 { a: std.Vec.filled(words, i + 1) } }
+    fn once(mut w: Self) { let _ = sum_all(w.a).black_box() }
+}
+
+struct Writing8 { a: Vec<u64>, k: u64 = 0 }
+impl Work for Writing8 {
+    fn prepare(i: u64, words: u64) -> Self { Writing8 { a: std.Vec.filled(words, i + 1) } }
+    fn once(mut w: Self) {
+        w.k += 1
+        fill_all(mut w.a, w.k.black_box())
+        let _ = w.a[0].black_box()
+    }
+}
+
+struct Copying8 { a: Vec<u64>, b: Vec<u64> }
+impl Work for Copying8 {
+    fn prepare(i: u64, words: u64) -> Self { Copying8 { a: std.Vec.filled(words, i + 1), b: std.Vec.filled(words, 1) } }
+    fn once(mut w: Self) {
+        copy_all(mut w.b, w.a)
+        std.mem.swap(mut w.a, mut w.b)
+        let _ = w.a[0].black_box()
+    }
+}
+
+/// Eight sums at once, so the adder isn't the limit.
+@overflow(wrap)
+fn sum_all(a: [u64]) -> u64 {
+    let s = std.simd.u64x8.splat(0)
+    let i: u64 = 0
+    while i + 8 <= a.len {
+        s = s + std.simd.u64x8.load_slice(a, i)
+        i += 8
+    }
+    s.reduce_add()
+}
+
+fn fill_all(mut a: [u64], v: u64) { for i in 0..a.len { a[i] = v } }
+
+fn copy_all(mut to: [u64], from: [u64]) {
+    let n = std.num.min(to.len, from.len)
+    for i in 0..n { to[i] = from[i] }
+}
+
+fn memory_test(work: str, n: u64, o: BenchOptions, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<f64> needs { std.tasks.Tasks, std.sys.Clock } {
+    let words = MEMORY_BYTES / n / 8
+    let by = (words * 8).to_f64() / 1000000000.0
+    // Touched by the thread that uses it, so that machines with several memory nodes give each
+    // thread its own nearby memory.
+    match work {
+        "read" => times(throughput<Reading8>(n, o, stop, words), by)
+        "write" => times(throughput<Writing8>(n, o, stop, words), by)
+        _ => times(throughput<Copying8>(n, o, stop, words), by)
+    }
+}
+
+/// 32-bit values per cache line of 64 bytes.
+const LINE: u64 = 16
+const LINES: u64 = (256 << 20) / 64
+const HOPS: u64 = 100_000
+
+struct Chain { list: Vec<u32>, at: u32 = 0 }
+impl Work for Chain {
+    fn prepare(_i: u64, _words: u64) -> Self { Chain { list: random_chain() } }
+    fn once(mut w: Self) {
+        let at = w.at
+        for _ in 0..HOPS { at = w.list[at.to_u64()] }
+        w.at = at.black_box()
+    }
+}
+
+/// Follows a random chain through 256 MB, so that nothing can guess ahead.
+fn latency_test(o: BenchOptions, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<f64> needs { std.tasks.Tasks, std.sys.Clock } {
+    throughput<Chain>(1, o, stop, 0).filter({ r => r > 0.0 }).map { r => 1000000000.0 / (r * HOPS.to_f64()) }
+}
+
+fn random_chain() -> Vec<u32> {
+    let order: Vec<u32> = std.Vec.from_fn(LINES) { i => i.to_u32() }
+    let s: u64 = 12345
+    let i = LINES - 1
+    while i > 0 {
+        order.swap(i, next_random(mut s) % (i + 1))
+        i -= 1
+    }
+    let chain: Vec<u32> = std.Vec.filled(LINES * LINE, 0)
+    for w in 0..LINES { chain[order[w].to_u64() * LINE] = order[(w + 1) % LINES] * LINE.to_u32() }
+    chain
+}
+
+// ---------------------------------------------------------------------------
+// Disk
+// ---------------------------------------------------------------------------
+
+/// Reading and writing without the page cache in between, which needs memory that starts at a
+/// whole page.
+pub shareable service DiskAccess {
+    /// A new file, and whether it can be used directly.
+    fn create(path: str) -> (i32, bool) fails { std.os.Errno }
+    fn close(fd: i32)
+    /// Memory filled with `bytes`.
+    fn block(bytes: Vec<u8>) -> u64
+    fn free(block: u64)
+    /// Writes the block, its first bytes replaced by `mark`.
+    fn put(fd: i32, block: u64, len: u64, at: u64, mark: u64) fails { std.os.Errno }
+    fn get(fd: i32, block: u64, len: u64, at: u64) fails { std.os.Errno }
+    /// Everything written so far is on the drive when this returns.
+    fn flush(fd: i32) fails { std.os.Errno }
+    /// Makes sure that reads come from the drive, even where direct access falls back to the cache.
+    fn forget(fd: i32)
+    fn expect_random(fd: i32)
+}
+
+shareable extern service RawDisk {
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn aligned_alloc(align: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "aligned_alloc"
+    fn free(p: u64) = "free"
+    fn memcpy(to: u64, @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn pwrite(fd: i32, from: u64, n: std.ffi.CSize, at: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    fn pread(fd: i32, to: u64, n: std.ffi.CSize, at: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync"
+    fn posix_fadvise(fd: i32, at: i64, len: i64, advice: i32) -> i32 = "posix_fadvise"
+}
+
+/// The same on every processor except ARM.
+fn direct_flag() -> i32 needs { std.sys.Env } { if std.os.uname_arch() is .Some(.Aarch64) { 0x10000 } else { 0x4000 } }
+
+pub layer DiskAccess.Live(direct: i32): DiskAccess needs { RawDisk } {
+    fn create(path: str) -> (i32, bool) fails { std.os.Errno } {
+        // O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC
+        let flags: i32 = 2 | 0x40 | 0x200 | 0x80000
+        // tmpfs and some others have no direct access.
+        if (try RawDisk.open("$path\0", flags | direct, 0o600)) is .Ok(fd) { return (fd, true) }
+        (RawDisk.open("$path\0", flags, 0o600)?, false)
+    }
+    fn close(fd: i32) { let _ = RawDisk.close(fd) }
+    fn block(bytes: Vec<u8>) -> u64 {
+        let p = RawDisk.aligned_alloc(std.ffi.CSize.from_u64(4096), std.ffi.CSize.from_u64(bytes.len()))
+        RawDisk.memcpy(p, bytes, std.ffi.CSize.from_u64(bytes.len()))
+    }
+    fn free(block: u64) { RawDisk.free(block) }
+    fn put(fd: i32, block: u64, len: u64, at: u64, mark: u64) fails { std.os.Errno } {
+        let m: Vec<u8> = []
+        m.push_u64_le(mark)
+        let _ = RawDisk.memcpy(block, m, std.ffi.CSize.from_u64(8))
+        let done: u64 = 0
+        while done < len { done += RawDisk.pwrite(fd, block + done, std.ffi.CSize.from_u64(len - done), (at + done).to_i64())?.to_u64() }
+    }
+    fn get(fd: i32, block: u64, len: u64, at: u64) fails { std.os.Errno } {
+        let done: u64 = 0
+        while done < len {
+            let n = RawDisk.pread(fd, block + done, std.ffi.CSize.from_u64(len - done), (at + done).to_i64())?.to_u64()
+            // The file ended early.
+            if n == 0 { fail std.os.Errno { code: 5 } }
+            done += n
+        }
+    }
+    fn flush(fd: i32) fails { std.os.Errno } { let _ = RawDisk.fdatasync(fd)? }
+    fn forget(fd: i32) { let _ = RawDisk.posix_fadvise(fd, 0, 0, 4) }
+    fn expect_random(fd: i32) { let _ = RawDisk.posix_fadvise(fd, 0, 0, 1) }
+}
+
+struct DiskTest { fd: i32, path: str, size: u64, direct: bool, written: bool = false, block: u64 }
+
+const BLOCK: u64 = 4 << 20
+
+fn DiskTest.open(folder: str, size: u64) -> DiskTest needs { Host, DiskAccess } fails { Failure } {
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail Failure.io("Couldn't use $folder", e) }
+    let .Some((free, _)) = Kernel.free_space(folder) else { fail Failure { message: "Couldn't check the free space." } }
+    if free < size * 2 { fail Failure { message: "Needs ${bytes_text(size * 2)} free in $folder." } }
+    let path = join(folder, ".tlig-disk-test-${std.sys.Process.pid()}")
+    let (fd, direct) = try { DiskAccess.create(path)? } catch { e => fail Failure { message: "Couldn't write to $folder: ${e.message()}" } }
+    DiskTest { fd, path, size, direct, block: DiskAccess.block(noise(BLOCK, 99)) }
+}
+
+fn DiskTest.close(d: DiskTest) needs { std.sys.Fs, DiskAccess } {
+    DiskAccess.close(d.fd)
+    DiskAccess.free(d.block)
+    discard(d.path)
+}
+
+@overflow(wrap)
+fn step(at: u64, range: u64) -> u64 { (at * 1_664_525 + 1_013_904_223) & (range - 1) }
+
+fn DiskTest.run(mut d: DiskTest, work: str, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<f64> needs { std.sys.Clock, DiskAccess } fails { Failure } {
+    if work != "write" && !d.written { fail Failure { message: "The write test has to finish first." } }
+    try { d.measure(work, stop)? } catch { e => fail Failure { message: "Disk error: ${e.message()}" } }
+}
+
+fn DiskTest.measure(mut d: DiskTest, work: str, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<f64> needs { std.sys.Clock, DiskAccess } fails { std.os.Errno } {
+    let rates: Vec<f64> = []
+    DiskAccess.flush(d.fd)?
+    DiskAccess.forget(d.fd)
+    if work == "write" || work == "read" {
+        // One pass over the file, in four timed parts.
+        let blocks = d.size / BLOCK
+        for part in 0..4 {
+            let start = std.sys.Clock.now()
+            let first = blocks * part / 4
+            let last = blocks * (part + 1) / 4
+            for i in first..last {
+                if stopped(stop) { return [] }
+                if work == "write" { DiskAccess.put(d.fd, d.block, BLOCK, i * BLOCK, i)? } else { DiskAccess.get(d.fd, d.block, BLOCK, i * BLOCK)? }
+            }
+            if work == "write" { DiskAccess.flush(d.fd)? }
+            rates.push(((last - first) * BLOCK).to_f64() / 1000000.0 / seconds_since(start))
+        }
+        if work == "write" { d.written = true }
+        return rates
+    }
+    DiskAccess.expect_random(d.fd)
+    // An odd step through a power-of-two range visits every page once: nothing is read twice.
+    let range: u64 = 1
+    while range * 2 <= d.size / 4096 { range = range * 2 }
+    let at: u64 = 7
+    for _ in 0..4 {
+        let start = std.sys.Clock.now()
+        let n: u64 = 0
+        while std.sys.Clock.now() - start < 600_000_000 && !stopped(stop) {
+            for _ in 0..16 {
+                at = step(at, range)
+                if work == "randwrite" { DiskAccess.put(d.fd, d.block, 4096, at * 4096, at)? } else { DiskAccess.get(d.fd, d.block, 4096, at * 4096)? }
+                n += 1
+            }
+        }
+        if work == "randwrite" { DiskAccess.flush(d.fd)? }
+        rates.push(n.to_f64() / seconds_since(start))
+    }
+    rates
+}
+
+fn seconds_since(start: u64) -> f64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.now() - start, 1).to_f64() / 1000000000.0 }
+
+// ---------------------------------------------------------------------------
+// Graphics
+// ---------------------------------------------------------------------------
+
+/// 64 invocations per group, each doing `loops` times 8 fused multiply-adds on four numbers.
+const SHADER: str = r"
+struct Params { loops: u32, a: u32, b: u32, c: u32 }
+@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
+@group(0) @binding(1) var<uniform> p: Params;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var x = vec4<f32>(f32(id.x)) * 0.001 + vec4<f32>(0.1, 0.2, 0.3, 0.4);
+    var y = x + vec4<f32>(0.5);
+    let k = vec4<f32>(0.999);
+    for (var i = 0u; i < p.loops; i++) {
+        x = fma(x, k, y); y = fma(y, k, -x);
+        x = fma(x, k, y); y = fma(y, k, -x);
+        x = fma(x, k, y); y = fma(y, k, -x);
+        x = fma(x, k, y); y = fma(y, k, -x);
+    }
+    out[id.x % arrayLength(&out)] = x + y;
+}"
+const SHADER_GROUPS: u32 = 16384
+const SHADER_LOOPS: u32 = 256
+const COPIED: u64 = 128 << 20
+
+fn gpu_test(g: GpuDevice, work: str, o: BenchOptions, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> Vec<f64> needs { Compute, std.sys.Clock } fails { Failure } {
+    let copying = work == "copy"
+    let ready = if copying { Compute.memory(g, COPIED)? } else { Compute.prepare(g, SHADER, SHADER_LOOPS)? }
+    // 8 multiply-adds on 4 numbers are 64 operations, each for 64 invocations.
+    let unit = if copying { COPIED.to_f64() / 1000000000.0 } else { SHADER_GROUPS.to_f64() * 64.0 * SHADER_LOOPS.to_f64() * 64.0 / 1000000000.0 }
+    // First find an amount of work that takes about 0.3 s.
+    let amount: u32 = 1
+    let out: Vec<f64> = []
+    while out.len() < o.rounds && !stopped(stop) {
+        let start = std.sys.Clock.now()
+        if copying { Compute.copy(g, ready, COPIED, amount) } else { Compute.work(g, ready, SHADER_GROUPS, amount) }
+        let s = seconds_since(start)
+        if s < 0.2 && amount < 1 << 20 {
+            // Small steps: one job that runs for seconds would freeze the desktop.
+            let grow = std.num.min(std.num.max(0.3 / std.num.max(s, 0.0001), 1.2), 4.0)
+            amount = std.f64.ceil(amount.to_f64() * grow).to_u32()
+            continue
+        }
+        out.push(amount.to_f64() * unit / s)
+    }
+    out
+}

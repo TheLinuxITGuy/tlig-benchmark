@@ -1,0 +1,137 @@
+/// The Flight recorder page.
+namespace tlig
+
+struct Panel { name: str, value: str, c: ui.Color, scale: Scale, axis: Axis, all: Vec<Series> }
+
+fn panels(a: State, s: Snapshot) -> Vec<Panel> {
+    let p = a.palette
+    let f = a.settings.fahrenheit
+    let bits = a.settings.bits
+    [
+        Panel { name: "Processor", value: pct_or(s.cpu.usage), c: p.cpu, scale: .To(100.0), axis: .Percent, all: [Series { name: a.t("Usage"), metric: .CpuUsage, color: p.cpu, fill: true }, Series { name: a.t("Kernel"), metric: .CpuKernel, color: p.kernel }] },
+        Panel { name: "Memory", value: pct_or(s.mem.pct()), c: p.mem, scale: .To(100.0), axis: .Percent, all: [Series { name: a.t("Memory"), metric: .MemoryShare, color: p.mem, fill: true }] },
+        Panel { name: "Graphics", value: pct_or(s.gpu_busy()), c: p.gpu, scale: .To(100.0), axis: .Percent, all: [Series { name: a.t("Graphics"), metric: .AnyGpu, color: p.gpu, fill: true }] },
+        Panel { name: "Disks", value: rate_or(s.disk_bps(), false), c: p.disk, scale: .Fit(100000.0), axis: .Rate(false), all: [Series { name: a.t("Read"), metric: .DiskRead(.None), color: p.disk, fill: true }, Series { name: a.t("Write"), metric: .DiskWrite(.None), color: p.power }] },
+        Panel { name: "Network", value: rate_or(s.net_bps(), bits), c: p.net, scale: .Fit(10000.0), axis: .Rate(bits), all: [Series { name: a.t("Down"), metric: .NetDown(.None), color: p.net, fill: true }, Series { name: a.t("Up"), metric: .NetUp(.None), color: p.power }] },
+        Panel { name: "Power", value: watts_or(s.watts()), c: p.power, scale: .Fit(10.0), axis: .Watts, all: [Series { name: a.t("Power"), metric: .Watts, color: p.power, fill: true }] },
+        Panel { name: "Temperature", value: temp_or(s.hotspot(), f), c: p.temp, scale: .To(110.0), axis: .Degrees(f), all: [Series { name: a.t("Temperature"), metric: .Heat, color: p.temp, fill: true }] },
+    ]
+}
+
+fn recorder_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let s = a.shown()
+    beside(mut v, "buttons") { mut v =>
+        if a.recording is .Some(x) {
+            badge(mut v, "state", "${a.t("Recording")} ${timecode(x.0)}", p.bad)
+            words(mut v, "samples", "${x.1} samples", 13.5, p.dim)
+        }
+        let on = a.recording is .Some(_)
+        press(mut v, a, "record", Btn { icon: if on { I_STOP } else { I_RECORD }, label: a.t(if on { "Stop and save" } else { "Record" }), line: .Some(p.bad) }, .ToggleRecording)
+        button_with(mut v, a, I_FOLDER_OPEN, "Open recording…", .Start(.Pick { purpose: .Recording }))
+        if a.replay is .Some(_) { button(mut v, a, "Back to live", .BackToLive) }
+    }
+    if a.replay is .Some(x) { player(mut v, a, x, s, r.w) }
+    scrolling(mut v, "scroll", 10.0) { mut v =>
+        let w = r.w
+        let n = if w > 760.0 { 2u64 } else { 1 }
+        let gw = (w - 10.0 * (n - 1).to_f32()) / n.to_f32()
+        let all = panels(a, s)
+        let i = 0u64
+        while i < all.len() + 1 {
+            v.row_at("panels", i, ui.Box { gap: 10.0 }) { mut v =>
+                for k in i..std.num.min(i + n, all.len() + 1) {
+                    if k == all.len() {
+                        card(mut v, a, "busiest", gw) { mut v =>
+                            v.col("inner", ui.Box { h: px(140.0), gap: 6.0 }) { mut v =>
+                                title(mut v, a, "title", a.t("Top processes"), 16.0)
+                                for q in s.top_by_cpu(5) {
+                                    v.row_ix(q, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                        one_line(mut v, "name", s.procs[q].facts.name, gw - 216.0, 14.5, p.text, BODY)
+                                        num(mut v, "cpu", padded(pct_text(s.procs[q].cpu), 6, false), 13.0, p.cpu)
+                                        num(mut v, "memory", bytes_text(s.procs[q].mem), 13.0, p.dim)
+                                    }
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    let x = all[k].clone()
+                    card(mut v, a, x.name, gw) { mut v =>
+                        beside(mut v, "head") { mut v =>
+                            title(mut v, a, "name", a.t(x.name), 16.0)
+                            v.space()
+                            num(mut v, "value", x.value, 14.5, x.c)
+                        }
+                        graph(mut v, a, "${x.name}-graph", Graph { label: x.name.clone(), w: gw - 26.0, h: 112.0, color: x.c, scale: x.scale, axis: x.axis }, x.all)
+                    }
+                }
+            }
+            i += n
+        }
+        title(mut v, a, "saved", a.t("Saved recordings"), 18.0)
+        if a.recordings.value is .Some(.Ok(list)) {
+            if list.is_empty() { wrapped(mut v, "none", "Nothing recorded yet. Press Record, or Ctrl+R on any page, when the computer starts to slow down.", 14.0, p.dim) }
+            for x in list {
+                let file = last_part(x.path)
+                beside(mut v, x.path) { mut v =>
+                    button_with(mut v, a, I_PLAY, "Replay", .LoadRecording(x.path.clone()))
+                    icon_button(mut v, a, I_EXPORT, "Show in the file manager", .Reveal(x.path.clone()))
+                    icon_button(mut v, a, I_TRASH, "Delete", .Ask(Question { title: "Delete this recording?", body: "$file will be deleted. You can't undo this.", button: "Delete", does: [.DeleteRecording(x.path.clone())] }))
+                    words(mut v, "name", if cut_last(file, ".") is .Some((stem, _)) { stem.clone() } else { file }, 14.5, p.text)
+                    num(mut v, "size", bytes_text(x.bytes), 13.0, p.dim)
+                }
+            }
+        }
+    }
+}
+
+/// The buttons for a recording, and the whole of it at a glance, which is also where to go to
+/// another moment.
+fn player(mut v: ui.View<Msg>, a: State, x: Replay, s: Snapshot, w: f32) {
+    let p = a.palette
+    let len = x.length()
+    let inner = w - 26.0
+    card(mut v, a, "player", w) { mut v =>
+        beside(mut v, "controls") { mut v =>
+            icon_button(mut v, a, if x.playing { I_PAUSE } else { I_PLAY }, "Play or pause (Space)", .TogglePause)
+            for (n, name) in [(0.5f32, "0.5×"), (1.0, "1×"), (2.0, "2×"), (5.0, "5×"), (10.0, "10×"), (30.0, "30×")] { choice(mut v, a, name, name, x.speed == n, .Speed(n)) }
+            v.space()
+            words(mut v, "date", datetime(s.t, a.zone), 13.5, p.dim)
+            num(mut v, "time", "${timecode(x.at)} / ${timecode(len)}", 14.0, p.text)
+        }
+        // The tallest reading in each strip.
+        let strips = std.f32.max(inner / 2.0, 1.0).to_u64()
+        let peaks: Vec<f32> = std.Vec.from_fn(strips + 1) { _i => -1.0f32 }
+        for f in x.frames {
+            if f.cpu.usage is .Some(u) {
+                let i = std.num.min(((f.t - x.frames[0].t) / std.f64.max(len, 0.001) * strips.to_f64()).to_u64(), strips)
+                peaks[i] = std.f32.max(peaks[i], u)
+            }
+        }
+        let every = std.f32.max(inner / x.frames.len().to_f32(), 2.0)
+        let back = v.style(ui.Style { radius: 5.0, bg: .Some(mix(p.bg, p.cpu, 0.05)), clip_children: true })
+        v.stack("whole", ui.Box { w: px(inner), h: px(46.0), style: back }) { mut v =>
+            let c = mix(p.bg, p.cpu, 0.55)
+            for i in 0..peaks.len() { if peaks[i] >= 0.0 { let h = 2.0 + peaks[i] / 100.0 * 40.0; draw_box(mut v, i.to_f32() * 2.0, 46.0 - h, every, h, c, 0.0) } }
+            let at = (x.at / std.f64.max(len, 0.001)).to_f32() * inner
+            draw_box(mut v, at - 1.0, 0.0, 2.0, 46.0, p.text, 0.0)
+            draw_box(mut v, at - 5.0, 0.0, 10.0, 10.0, p.text, 5.0)
+        }
+        let held = dragged(a, "player")
+        let now = x.at
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Key)) { move e =>
+            let to = Msg.Seek(std.f32.clamp(e.x / inner, 0.0, 1.0).to_f64() * len)
+            match e.kind {
+                .Down { .. } => .Send(.Both([.Dragging(.Some(Drag { what: "player", from: e.x, start: 0.0 })), to]))
+                .Move => if held { .Send(to) } else { .Pass }
+                .Up { .. } => .Send(.Dragging(.None))
+                .Cancel => .Send(.Dragging(.None))
+                .Key { key, .. } => if key is .Left { .Send(.Seek(now - 5.0)) } else if key is .Right { .Send(.Seek(now + 5.0)) } else { .Pass }
+                _ => .Pass
+            }
+        }
+        v.describe_label("Position in recording")
+        if x.cut_short { wrapped(mut v, "short", "This recording ended early, for example because the computer lost power. Everything saved until then is here.", 13.5, p.warn) }
+    }
+}

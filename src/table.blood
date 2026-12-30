@@ -1,0 +1,258 @@
+/// A table with sortable, hideable, resizable columns, keyboard control and its own scrollbars.
+namespace tlig
+
+pub struct Col { id: str, width: f32, right: bool = false }
+
+pub enum Cell {
+    Text(str)
+    Dim(str)
+    Num(str)
+    Tone(str, ui.Color)
+    /// A number over a bar of this length (0 to 1).
+    Bar(str, f32, ui.Color)
+    Tree { depth: u64, kids: bool, open: bool, image: Option<ui.ImageId>, name: str }
+    /// An app: its icon and name.
+    App(Option<ui.ImageId>, str)
+}
+
+pub const ROW: f32 = 30.0
+const HEAD: f32 = 28.0
+const BAR: f32 = 10.0
+
+/// The sort order chosen for a table: the column, and whether the smallest comes first.
+pub fn sort_of(s: Settings, table: str, usual: (str, bool)) -> (str, bool) {
+    if s.sort.get_cloned_str(table) is .Some(p) { (p.a.clone(), p.b) } else { usual }
+}
+
+fn dragged(a: State, what: str) -> bool { if a.drag is .Some(d) { d.what == what } else { false } }
+
+/// Draws the rows of `ids` that are in sight; an empty id is a heading that can't be chosen.
+/// `at` is the row chosen and `menus` whether a right click opens a menu for a row.
+pub fn table(mut v: ui.View<Msg>, a: State, id: str, w: f32, h: f32, cols: [Col], usual: (str, bool), ids: Vec<str>, at: Option<u64>, menus: bool, cell: (u64, str) -> Cell) {
+    let p = a.palette
+    let hidden = a.settings.hidden.get_cloned_str(id) ?? []
+    let shown: Vec<(str, f32, bool)> = []
+    let total = 0.0f32
+    for i in 0..cols.len {
+        if i > 0 && hidden.contains(cols[i].id.clone()) { continue }
+        let cw = std.f32.max(a.widths.get_cloned_str("$id:${cols[i].id}") ?? cols[i].width, if i == 0 { 110.0 } else { 48.0 })
+        shown.push((cols[i].id.clone(), cw, cols[i].right))
+        total += cw
+    }
+    let (sort, up) = sort_of(a.settings, id, usual)
+    let n = ids.len()
+    let wide = total > w - BAR
+    let room = std.num.max(std.f32.floor((h - HEAD - (if wide { BAR } else { 0.0 })) / ROW).to_u64(), 1)
+    let l = a.list(id)
+    let most = if n > room { (n - room).to_f32() } else { 0.0 }
+    let top = std.f32.clamp(std.f32.round(l.scroll), 0.0, most)
+    let first = top.to_u64()
+    let last = std.num.min(first + room, n)
+    let slide = std.f32.clamp(l.slide, 0.0, std.f32.max(total - (w - BAR), 0.0))
+
+    // Where the columns end, and where the carets of a tree are.
+    let edges: Vec<(str, f32, f32, bool)> = []
+    let x = -slide
+    for c in shown {
+        edges.push((c.0.clone(), x, c.1, c.2))
+        x += c.1
+    }
+    // What the rows in sight say, a cell for each column.
+    let carets: Vec<f32> = []
+    let rows: Vec<Vec<Cell>> = []
+    for i in first..last {
+        let line: Vec<Cell> = []
+        let caret = -100.0f32
+        for (name, cx, _cw, _right) in edges {
+            let c = cell(i, name)
+            if c is .Tree { depth, kids, .. } { if kids { caret = cx + 4.0 + depth.to_f32() * 16.0 } }
+            line.push(c)
+        }
+        carets.push(caret)
+        rows.push(line)
+    }
+    let over = pointed(a, id)
+    let inner = v.style(ui.Style { clip_children: true })
+    v.stack(id, ui.Box { w: px(w), h: px(h), style: inner }) { mut v =>
+        v.stack("cells", ui.Box { w: px(w - BAR), h: px(h - (if wide { BAR } else { 0.0 })), style: inner }) { mut v =>
+            let bw = w - BAR
+            draw_box(mut v, 0.0, HEAD - 1.0, bw, 1.0, p.line, 0.0)
+            for i in first..last {
+                let y = HEAD + (i - first).to_f32() * ROW
+                if at == .Some(i) { draw_box(mut v, 0.0, y, bw, ROW, mix(p.bg, p.accent, 0.38), 0.0) } else if over == .Some(i) && !ids[i].is_empty() { draw_box(mut v, 0.0, y, bw, ROW, mix(p.bg, p.text, 0.14), 0.0) } else if a.settings.row_highlights && i % 2 == 0 { draw_box(mut v, 0.0, y, bw, ROW, mix(p.bg, p.text, 0.035), 0.0) }
+            }
+            for c in 1..edges.len() { draw_box(mut v, edges[c].1, 2.0, 1.0, HEAD - 2.0 + (last - first).to_f32() * ROW, mix(p.bg, p.line, 0.8), 0.0) }
+            for (name, cx, cw, right) in edges {
+                let on = sort == name
+                let color = if on { p.accent } else { p.dim }
+                let label = a.t(name)
+                let caret = if on { 14.0f32 } else { 0.0 }
+                draw_text(mut v, label, ui.Rect { x: cx + 6.0, y: 0.0, w: cw - 12.0 - caret, h: HEAD }, 13.0, color, BOLD, if right { .Right } else { .Left })
+                if on {
+                    let tw = std.f32.min(v.measure_text(label, font(13.0, BOLD)), cw - 12.0 - caret)
+                    draw_text(mut v, if up { I_CARET_UP } else { I_CARET_DOWN }, ui.Rect { x: if right { cx + cw - 18.0 } else { cx + 9.0 + tw }, y: 0.0, w: 14.0, h: HEAD }, 11.0, color, SYMBOLS, .Left)
+                }
+            }
+            let images: Vec<(f32, f32, ui.ImageId)> = []
+            for i in first..last {
+                let y = HEAD + (i - first).to_f32() * ROW
+                for k in 0..edges.len() {
+                    let (_name, cx, cw, right) = edges[k].clone()
+                    let align: ui.TextAlign = if right { .Right } else { .Left }
+                    let box = ui.Rect { x: cx + 6.0, y, w: cw - 12.0, h: ROW }
+                    match rows[i - first][k] {
+                        .Text(t) => draw_text(mut v, t, box, 14.5, p.text, BODY, align)
+                        .Dim(t) => draw_text(mut v, t, box, 14.5, p.dim, if t == I_LOCK_SIMPLE { SYMBOLS } else { BODY }, align)
+                        .Tone(t, c) => draw_text(mut v, t, box, 14.5, c, BODY, align)
+                        .Num(t) => draw_text(mut v, t, box, 13.0, p.text, MONO, align)
+                        .Bar(t, part, c) => {
+                            if part > 0.004 {
+                                let long = (cw - 4.0) * std.f32.min(part, 1.0)
+                                draw_box(mut v, cx + cw - 2.0 - long, y + 2.0, long, ROW - 4.0, c.with_alpha(0.16), 3.0)
+                            }
+                            draw_text(mut v, t, box, 13.0, p.text, MONO, align)
+                        }
+                        .App(image, t) => {
+                            if image is .Some(m) { images.push((cx + 6.0, y + 6.0, m)) } else { draw_text(mut v, I_APP_WINDOW, ui.Rect { x: cx + 6.0, y, w: 20.0, h: ROW }, 16.0, mix(p.bg, p.dim, 0.6), SYMBOLS, .Left) }
+                            draw_text(mut v, t, ui.Rect { x: cx + 31.0, y, w: cw - 37.0, h: ROW }, 14.5, p.text, BODY, .Left)
+                        }
+                        .Tree { depth, kids, open, image, name } => {
+                            let from = cx + 4.0 + depth.to_f32() * 16.0
+                            if kids {
+                                draw_text(mut v, if open { I_CARET_DOWN } else { I_CARET_RIGHT }, ui.Rect { x: from + 3.0, y, w: 16.0, h: ROW }, 11.0, p.text, SYMBOLS, .Left)
+                            }
+                            if image is .Some(m) { images.push((from + 21.0, y + 6.0, m)) } else { draw_text(mut v, I_APP_WINDOW, ui.Rect { x: from + 21.0, y, w: 20.0, h: ROW }, 16.0, mix(p.bg, p.dim, 0.6), SYMBOLS, .Left) }
+                            draw_text(mut v, name, ui.Rect { x: from + 46.0, y, w: cx + cw - from - 50.0, h: ROW }, 14.5, p.text, BODY, .Left)
+                        }
+                    }
+                }
+            }
+            for i in 0..images.len() {
+                let (ix, iy, m) = images[i]
+                let place = v.style(ui.Style { pad: ui.Insets { left: std.f32.max(ix, 0.0), top: iy, right: 0.0, bottom: 0.0 }, blocks_input: false })
+                if ix > -4.0 { v.stack_at("picture", i, ui.Box { w: .Hug, h: .Hug, style: place }) { mut v => v.image("icon", ui.Size { w: 18.0, h: 18.0 }, m) } }
+            }
+        }
+        // The scrollbars.
+        let track = h - HEAD - (if wide { BAR } else { 0.0 })
+        if most > 0.0 { bar(mut v, a, "up-down", w - BAR + 2.0, HEAD, BAR - 2.0, track, top / most, room.to_f32() / n.to_f32(), true, dragged(a, "up:$id")) }
+        if wide { bar(mut v, a, "left-right", 0.0, h - BAR + 2.0, w - BAR, BAR - 2.0, slide / (total - (w - BAR)), (w - BAR) / total, false, dragged(a, "side:$id")) }
+    }
+    if at is .Some(i) {
+        for (key, by) in [(ui.KeyIn.Up, -1i64), (ui.KeyIn.Down, 1i64), (ui.KeyIn.PageUp, -15i64), (ui.KeyIn.PageDown, 15i64)] {
+            let to = std.num.max(std.num.min(i.to_i64() + by, n.to_i64() - 1), 0)
+            // Headings are passed over.
+            while to > 0 && to < n.to_i64() - 1 && ids[to.to_u64()].is_empty() { to += if by > 0 { 1 } else { -1 } }
+            let row = to.to_u64()
+            if row != i && !ids[row].is_empty() { v.key(key, ui.Mods {}, .Pick { list: id.clone(), id: ids[row].clone(), at: row, room, open: false }) }
+        }
+    }
+
+    let choose: Vec<MenuItem> = [MenuItem { label: a.t("Columns"), mark: .Title }]
+    for i in 1..cols.len {
+        choose.push(MenuItem { label: a.t(cols[i].id), mark: .Check(!hidden.contains(cols[i].id.clone())), does: [.Hide { table: id.clone(), column: cols[i].id.clone() }] })
+    }
+    let visible = ids[first..last].to_vec()
+    let name = id.clone()
+    let drag = a.drag.clone()
+    let full = std.f32.max(h - HEAD - (if wide { BAR } else { 0.0 }), 1.0)
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Wheel).with(.Leave)) { move e => match e.kind {
+        .Wheel { dx, dy, precise } => {
+            let by = if e.mods.shift { dy } else { dx }
+            if by != 0.0 && total > w - BAR { return .Send(.Slide { list: name.clone(), to: slide + by * (if precise { 1.0 } else { 40.0 }) }) }
+            if dy == 0.0 || most == 0.0 { return .Pass }
+            // The position is kept in rows, so slow scrolling adds up.
+            let rows = if precise { dy / ROW } else { std.f32.clamp(dy, -1.0, 1.0) * 3.0 }
+            .Send(.Scroll { list: name.clone(), to: std.f32.clamp(std.f32.clamp(l.scroll, 0.0, most) + rows, 0.0, most) })
+        }
+        .Move => {
+            let .Some(d) = drag else {
+                let row = if e.y < HEAD || e.x > w - BAR { visible.len() } else { std.f32.floor((e.y - HEAD) / ROW).to_u64() }
+                let now: Option<u64> = if row < visible.len() { .Some(first + row) } else { .None }
+                if now == over { return .Pass }
+                return .Send(.Point(if now is .Some(i) { .Some((name.clone(), i.to_f32())) } else { .None }))
+            }
+            if d.what == "up:$name" {
+                return .Send(.Scroll { list: name.clone(), to: std.f32.clamp(d.start + (e.y - d.from) / full * n.to_f32(), 0.0, most) })
+            }
+            if d.what == "side:$name" { return .Send(.Slide { list: name.clone(), to: std.f32.clamp(d.start + (e.x - d.from) / (w - BAR) * total, 0.0, total - (w - BAR)) }) }
+            if d.what.starts_with("$name:") { return .Send(.Width { what: d.what.clone(), w: std.f32.clamp(d.start + e.x - d.from, 48.0, 1600.0) }) }
+            .Pass
+        }
+        .Leave => .Send(.Point(.None))
+        .Up { .. } => if drag is .Some(_) { .Send(.Dragging(.None)) } else { .Pass }
+        .Cancel => if drag is .Some(_) { .Send(.Dragging(.None)) } else { .Pass }
+        .Down { button, clicks } => {
+            if e.x > w - BAR { return if most > 0.0 { .Send(.Dragging(.Some(Drag { what: "up:$name", from: e.y, start: top }))) } else { .Pass } }
+            if wide && e.y > h - BAR { return .Send(.Dragging(.Some(Drag { what: "side:$name", from: e.x, start: slide }))) }
+            if e.y < HEAD {
+                if button is .Right { return .Send(.Menu(Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, items: choose.clone() })) }
+                for (col, cx, cw, _right) in edges {
+                    if std.f32.abs(e.x - cx - cw) < 5.0 { return .Send(.Dragging(.Some(Drag { what: "$name:$col", from: e.x, start: cw }))) }
+                }
+                for (col, cx, cw, right) in edges {
+                    // Numbers are most useful biggest first, names from A.
+                    if e.x >= cx && e.x < cx + cw { return .Send(.Sort { table: name.clone(), column: col.clone(), up: if sort == col { !up } else { !right } }) }
+                }
+                return .Pass
+            }
+            let row = std.f32.floor((e.y - HEAD) / ROW).to_u64()
+            if row >= visible.len() || visible[row].is_empty() { return .Pass }
+            let on_caret = carets[row] > -99.0 && e.x >= carets[row] && e.x < carets[row] + 20.0
+            let pick = Msg.Pick { list: name.clone(), id: visible[row].clone(), at: first + row, room, open: on_caret || (clicks == 2 && !(button is .Right)) }
+            if button is .Right {
+                if !menus { return .Pass }
+                return .Send(.Both([.Pick { list: name.clone(), id: visible[row].clone(), at: first + row, room, open: false }, .RowMenu { list: name.clone(), id: visible[row].clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }]))
+            }
+            .Send(pick)
+        }
+        _ => .Pass
+    } }
+}
+
+/// A scrollbar: `at` is how far it is and `part` how much is in sight, both from 0 to 1.
+fn bar(mut v: ui.View<Msg>, a: State, key: str, x: f32, y: f32, w: f32, h: f32, at: f32, part: f32, up: bool, held: bool) {
+    let p = a.palette
+    let place = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, blocks_input: false })
+    v.stack(key, ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+        v.stack("track", ui.Box { w: px(w), h: px(h) }) { mut v =>
+            let long = if up { h } else { w }
+            let thumb = std.f32.max(long * part, 24.0)
+            let from = (long - thumb) * std.f32.clamp(at, 0.0, 1.0)
+            let c = mix(p.bg, p.text, if held { 0.5 } else { 0.26 })
+            draw_box(mut v, 0.0, 0.0, w, h, mix(p.bg, p.text, 0.05), 4.0)
+            if up { draw_box(mut v, 0.0, from, w, thumb, c, 4.0) } else { draw_box(mut v, from, 0.0, thumb, h, c, 4.0) }
+        }
+    }
+}
+
+/// A resizable area under a table that always leaves room for the table. Returns nothing; use
+/// `drawer_height` for the room that is left.
+pub fn drawer_height(a: State, key: str, usual: f32, all: f32) -> f32 {
+    let most = std.f32.max(all * 0.55, 60.0)
+    std.f32.clamp(a.widths.get_cloned_str("drawer:$key") ?? usual, 60.0, most)
+}
+
+pub fn drawer(mut v: ui.View<Msg>, a: State, key: str, w: f32, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    let what = "drawer:$key"
+    let held = dragged(a, what)
+    let drag = a.drag.clone()
+    v.col(key, ui.Box { w: px(w), h: px(h) }) { mut v =>
+        v.stack("handle", ui.Box { w: px(w), h: px(10.0) }) { mut v =>
+            draw_box(mut v, 0.0, 4.0, w, if held { 2.0 } else { 1.0 }, if held { a.palette.accent } else { a.palette.line }, 0.0)
+        }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e => match e.kind {
+            // The handle moves along, so positions count from the top of the window.
+            .Down { .. } => .Send(.Dragging(.Some(Drag { what: what.clone(), from: e.rect.y + e.y, start: h })))
+            .Move => {
+                let .Some(d) = drag else { return .Pass }
+                if d.what != what { return .Pass }
+                .Send(.Width { what: what.clone(), w: std.f32.max(d.start + d.from - e.rect.y - e.y, 60.0) })
+            }
+            .Up { .. } => .Send(.Dragging(.None))
+            .Cancel => .Send(.Dragging(.None))
+            _ => .Pass
+        } }
+        v.scroll("body", ui.Box { h: .Fill, gap: 6.0 }) { mut v => body(mut v) }
+    }
+}

@@ -1,0 +1,103 @@
+/// Apps that start when you log in.
+namespace tlig
+
+pub struct StartupApp {
+    id: str,
+    name: str,
+    comment: str,
+    exec: str,
+    icon: str,
+    enabled: bool,
+    /// Skipped on this desktop by `OnlyShowIn` or `NotShowIn`.
+    other_desktop: bool,
+    path: str,
+    /// Installed for every user; turning it off writes a personal override.
+    system: bool,
+}
+
+/// One key of the `[Desktop Entry]` group.
+pub fn desktop_key(text: str, key: str) -> Option<str> {
+    let inside = false
+    for l in text.lines() {
+        let l = l.trim()
+        if l.starts_with("[") { inside = l == "[Desktop Entry]"; continue }
+        if !inside { continue }
+        let .Some((k, v)) = cut(l, "=") else { continue }
+        if k.trim_end() == key { return .Some(v.trim_start()) }
+    }
+    .None
+}
+
+pub fn list_startup(vars: Vars) -> Vec<StartupApp> needs { std.sys.Fs } {
+    scan_startup(join(vars.config_home(), "autostart"), "/etc/xdg/autostart", vars.get("XDG_CURRENT_DESKTOP") ?? "")
+}
+
+fn is_true(text: str, key: str) -> bool { std.text.lower(desktop_key(text, key) ?? "") == "true" }
+
+/// Whether this desktop is in the list under `key`, or nothing if there is no such list.
+fn names_desktop(text: str, key: str, desktop: str) -> Option<bool> {
+    let .Some(list) = desktop_key(text, key) else { return .None }
+    let mine = desktop.split(":")
+    .Some(list.split(";").any { d => !d.is_empty() && mine.contains(d) })
+}
+
+pub fn scan_startup(user: str, system: str, desktop: str) -> Vec<StartupApp> needs { std.sys.Fs } {
+    let v: Vec<StartupApp> = []
+    for (dir, sys) in [(system.clone(), true), (user.clone(), false)] {
+        for id in names_in(dir) {
+            if !id.ends_with(".desktop") { continue }
+            let path = join(dir, id)
+            let .Some(t) = read(path) else { continue }
+            let a = StartupApp {
+                id: id.clone(),
+                name: desktop_key(t, "Name") ?? "",
+                comment: desktop_key(t, "Comment") ?? "",
+                exec: desktop_key(t, "Exec") ?? "",
+                icon: desktop_key(t, "Icon") ?? "",
+                enabled: !is_true(t, "Hidden") && desktop_key(t, "X-GNOME-Autostart-enabled") != .Some("false"),
+                other_desktop: names_desktop(t, "OnlyShowIn", desktop) == .Some(false) || names_desktop(t, "NotShowIn", desktop) == .Some(true),
+                path,
+                system: sys,
+            }
+            // A personal override often holds only "Hidden=true"; keep the real name.
+            if v.find_index({ x => x.id == id }) is .Some(i) {
+                if v.try_remove(i) is .Some(old) {
+                    if a.name.is_empty() { a.name = old.name.clone() }
+                    if a.comment.is_empty() { a.comment = old.comment.clone() }
+                    if a.exec.is_empty() { a.exec = old.exec.clone() }
+                    if a.icon.is_empty() { a.icon = old.icon.clone() }
+                }
+            }
+            if a.name.is_empty() { a.name = id[0..id.len - 8].clone() }
+            v.push(a)
+        }
+    }
+    v.sort_by { a, b => std.text.cmp(std.text.lower(a.name), std.text.lower(b.name)) }
+    v
+}
+
+pub fn set_startup(vars: Vars, path: str, id: str, on: bool) needs { std.sys.Fs } fails { Failure } {
+    write_override(join(vars.config_home(), "autostart"), path, id, on)?
+}
+
+pub fn write_override(user: str, path: str, id: str, on: bool) needs { std.sys.Fs } fails { Failure } {
+    let .Some(text) = read(path) else { fail Failure { message: "Couldn't save the change: $path can't be read." } }
+    let out = ""
+    let inside = false
+    let done = false
+    for l in text.lines() {
+        let t = l.trim()
+        if t.starts_with("[") {
+            inside = t == "[Desktop Entry]"
+            out.push("$l\n")
+            if inside && !done { out.push("Hidden=${!on}\n"); done = true }
+            continue
+        }
+        let k = l.split("=")[0].trim()
+        if inside && (k == "Hidden" || (on && k == "X-GNOME-Autostart-enabled")) { continue }
+        out.push("$l\n")
+    }
+    if !done { fail Failure { message: "$path isn't a valid desktop file." } }
+    // This replaces a link instead of writing through it into someone else's file.
+    try { write_atomic(join(user, id), out)? } catch { e => fail Failure.io("Couldn't save the change", e) }
+}

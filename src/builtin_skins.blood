@@ -1,0 +1,32 @@
+/// The popout skins that come with TLIG Benchmark. docs/skins.md explains the format.
+namespace tlig
+
+pub const BUILT_IN: [str; 7] = [
+r##"{ "format": 1, "id": "default", "name": "Default", "author": "The Linux IT Guy", "description": "Segmented meters in your current colors." }"##,
+r##"{ "format": 1, "id": "dials", "name": "Dials", "author": "The Linux IT Guy", "description": "Four round gauges.",
+  "surfaces": { "window": "#14161CF5", "tile": "#1E222BFF", "border": "#3A4152" },
+  "ink": { "primary": "#EEF1F7", "secondary": "#8E97AA", "cpu": "#5BE49B", "memory": "#C792EA", "gpu": "#6CB6FF", "thermal": "#FFB454", "disk": "#5BE49B", "network": "#6CB6FF", "power": "#FFE066" },
+  "meters": { "style": "gauge", "columns": 4, "majorTicks": 6 } }"##,
+r##"{ "format": 1, "id": "traces", "name": "Traces", "author": "The Linux IT Guy", "description": "Scrolling history graphs.",
+  "surfaces": { "window": "#0B0E13F2", "tile": "#0F141C", "border": "#24303F" },
+  "meters": { "style": "graph", "columns": 2, "height": 44, "showsGrid": true } }"##,
+r##"{ "format": 1, "id": "rows", "name": "Rows", "author": "The Linux IT Guy", "description": "Six readings in very little space.",
+  "meters": { "style": "rows", "columns": 2, "segments": 12 },
+  "quadrants": ["cpu", "gpu", "memory", "disk", "thermal", "network"], "show": { "footer": false } }"##,
+r##"{ "format": 1, "id": "columns", "name": "Columns", "author": "The Linux IT Guy", "description": "Tall meters, like a mixing desk.",
+  "surfaces": { "window": "#191410F5", "tile": "#221B15", "border": "#5A4632" },
+  "ink": { "primary": "#FFE9CC", "secondary": "#B49A78" },
+  "meters": { "style": "vertical", "columns": 4, "segments": 18, "height": 96 }, "show": { "processes": false } }"##,
+r##"{ "format": 1, "id": "terminal", "name": "Terminal", "author": "The Linux IT Guy", "description": "Green on black, square corners.",
+  "metrics": { "cornerRadius": 0, "tileCornerRadius": 0 },
+  "surfaces": { "window": "#000000F0", "tile": "clear", "border": "#1F7A3A" },
+  "ink": { "primary": "#4CFF7A", "secondary": "#2BA84E", "cpu": "#4CFF7A", "memory": "#4CFF7A", "gpu": "#4CFF7A", "thermal": "#4CFF7A", "disk": "#4CFF7A", "network": "#4CFF7A", "power": "#4CFF7A" },
+  "typography": { "monospaced": true, "size": 12 }, "meters": { "style": "rows", "columns": 1, "segments": 28 },
+  "quadrants": ["cpu", "memory", "gpu", "thermal", "disk", "network"], "glow": { "radius": 3 } }"##,
+r##"{ "format": 1, "id": "porthole", "name": "Porthole", "author": "The Linux IT Guy", "description": "A round window with four dials.",
+  "metrics": { "borderWidth": 3 },
+  "surfaces": { "window": "#0E1A24F5", "tile": "clear", "border": "#B08D57" },
+  "ink": { "primary": "#F3E9D2", "secondary": "#9DB0BC", "cpu": "#7BE0AD", "memory": "#E5B8F4", "gpu": "#7CC6FE", "thermal": "#F7B267" },
+  "header": { "title": "TLIG" },
+  "meters": { "style": "gauge", "columns": 2 }, "show": { "processes": false, "footer": false }, "shape": { "kind": "circle" } }"##,
+]

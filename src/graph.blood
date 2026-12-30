@@ -1,0 +1,343 @@
+/// Moving graphs.
+namespace tlig
+
+/// A value that a graph follows through time.
+pub enum Metric {
+    CpuUsage
+    CpuKernel
+    /// The hottest processor sensor, on a scale where 110 degrees is 100.
+    HeatShare
+    Heat
+    MemoryShare
+    MemoryUsed
+    Core(u64)
+    CoreKernel(u64)
+    Node(u32)
+    GpuBusy(u64)
+    GpuMemory(u64)
+    AnyGpu
+    NpuBusy(u64)
+    /// Without a name: all of them.
+    DiskBusy(Option<str>)
+    DiskRead(Option<str>)
+    DiskWrite(Option<str>)
+    DiskTotal
+    NetDown(Option<str>)
+    NetUp(Option<str>)
+    NetTotal(Option<str>)
+    Watts
+    Clock
+    Sensor { chip: str, label: str }
+    WaitCpu
+    WaitMemory
+    WaitDisk
+    WaitMost
+}
+
+/// Degrees on a scale from 0 to 110.
+pub fn heat_share(c: f32) -> f32 { c / 110.0 * 100.0 }
+
+fn is_one(name: str, one: Option<str>) -> bool { if one is .Some(x) { x == name } else { true } }
+
+pub fn disk_sum(s: Snapshot, one: Option<str>, pick: (Disk) -> Option<f32>, most: bool) -> Option<f32> {
+    let r: Option<f32> = .None
+    for d in s.disks {
+        if !is_one(d.name, one) { continue }
+        r = if most { larger(r, pick(d)) } else { plus(r, pick(d)) }
+    }
+    r
+}
+
+/// Without a name, only what is a real network adapter counts.
+pub fn net_sum(s: Snapshot, one: Option<str>, pick: (Net) -> Option<f32>) -> Option<f32> {
+    let r: Option<f32> = .None
+    for n in s.nets {
+        if !(if one is .Some(x) { x == n.name } else { n.physical }) { continue }
+        r = plus(r, pick(n))
+    }
+    r
+}
+
+pub fn Pressure.most(x: Pressure) -> f32 { std.f32.max(std.f32.max(x.cpu, x.memory), x.io) }
+
+pub fn Metric.of(m: Metric, s: Snapshot) -> Option<f32> {
+    match m {
+        .CpuUsage => s.cpu.usage
+        .CpuKernel => s.cpu.kernel
+        .HeatShare => if s.hotspot() is .Some(t) { .Some(heat_share(t)) } else { .None }
+        .Heat => s.hotspot()
+        .MemoryShare => s.mem.pct()
+        .MemoryUsed => .Some(s.mem.used.to_f32())
+        .Core(i) => if i < s.cpu.cores.len() && s.cpu.usage is .Some(_) { .Some(s.cpu.cores[i].usage) } else { .None }
+        .CoreKernel(i) => if i < s.cpu.cores.len() { .Some(s.cpu.cores[i].kernel) } else { .None }
+        .Node(n) => {
+            let (sum, count) = (0.0f32, 0u64)
+            for c in s.cpu.cores { if c.node == n { sum += c.usage; count += 1 } }
+            if count > 0 { .Some(sum / count.to_f32()) } else { .None }
+        }
+        .GpuBusy(i) => if i < s.gpus.len() { s.gpus[i].busy.get() } else { .None }
+        .GpuMemory(i) => {
+            if i >= s.gpus.len() { return .None }
+            let .Some(used) = s.gpus[i].vram_used else { return .None }
+            let .Some(all) = s.gpus[i].vram_total else { return .None }
+            if all > 0 { .Some(used.to_f32() / all.to_f32() * 100.0) } else { .None }
+        }
+        .AnyGpu => s.gpu_busy()
+        .NpuBusy(i) => if i < s.npus.len() { s.npus[i].busy.get() } else { .None }
+        .DiskBusy(one) => disk_sum(s, one, { d => d.busy }, true)
+        .DiskRead(one) => disk_sum(s, one, { d => d.read_bps }, false)
+        .DiskWrite(one) => disk_sum(s, one, { d => d.write_bps }, false)
+        .DiskTotal => s.disk_bps()
+        .NetDown(one) => net_sum(s, one, { n => n.rx_bps })
+        .NetUp(one) => net_sum(s, one, { n => n.tx_bps })
+        .NetTotal(one) => both(net_sum(s, one, { n => n.rx_bps }), net_sum(s, one, { n => n.tx_bps }))
+        .Watts => s.watts()
+        .Clock => s.cpu.mhz
+        .Sensor { chip, label } => {
+            for t in s.temps { if t.chip == chip && t.label == label { return .Some(t.celsius) } }
+            .None
+        }
+        .WaitCpu => if s.pressure is .Some(x) { .Some(x.cpu) } else { .None }
+        .WaitMemory => if s.pressure is .Some(x) { .Some(x.memory) } else { .None }
+        .WaitDisk => if s.pressure is .Some(x) { .Some(x.io) } else { .None }
+        .WaitMost => if s.pressure is .Some(x) { .Some(x.most()) } else { .None }
+    }
+}
+
+/// How the numbers beside a graph are written.
+@derive(Copy)
+pub enum Axis { Plain, Percent, Bytes, Rate(bool), Degrees(bool), Watts, Clock }
+
+pub fn Axis.text(a: Axis, v: f32) -> str {
+    match a {
+        .Plain => fixed(v.to_f64(), 1)
+        .Percent => "${fixed(v.to_f64(), 0)}%"
+        .Bytes => bytes_text(std.f32.max(v, 0.0).to_u64())
+        .Rate(bits) => rate_text(v, bits)
+        .Degrees(f) => temp_text(v, f)
+        .Watts => watts_text(v)
+        .Clock => mhz_text(v)
+    }
+}
+
+@derive(Copy)
+pub enum Scale {
+    /// 0 to this value.
+    To(f32)
+    /// 0 to a round number above the highest point, at least this much.
+    Fit(f32)
+    /// Zooms in on the values, so small changes in a big number are visible.
+    Around(f32)
+}
+
+pub struct Series { name: str, metric: Metric, color: ui.Color, fill: bool = false }
+
+pub struct Graph {
+    label: str
+    w: f32
+    h: f32
+    color: ui.Color
+    scale: Scale
+    axis: Axis = .Percent
+    small: bool = false
+    grid: bool = true
+    /// Written in the corners of a small graph.
+    left: str = ""
+    right: str = ""
+}
+
+/// 0.83 -> 1, 1.2 -> 2, 37 -> 50
+pub fn nice(v: f32) -> f32 {
+    if v <= 0.0 || !std.f32.is_finite(v) { return 1.0 }
+    let m = std.f32.pow(10.0, std.f32.floor(std.f32.log10(v)))
+    let k = v / m
+    m * (if k <= 1.0 { 1.0 } else if k <= 2.0 { 2.0 } else if k <= 5.0 { 5.0 } else { 10.0 })
+}
+
+/// How many strokes and triangles one canvas takes.
+const STROKES: u64 = 250
+
+pub fn graph(mut v: ui.View<Msg>, a: State, key: str, g: Graph, all: Vec<Series>) {
+    let p = a.palette
+    let frames = a.frames()
+    let m = a.moment()
+    let (w, h) = (g.w, g.h)
+    let start = m.end - m.span
+    // From the last sample before the graph begins to the first after it ends.
+    let first = if frames.is_empty() { 0 } else { index_before(frames, start) }
+    let last = if frames.is_empty() { 0 } else { std.num.min(index_before(frames, m.end) + 2, frames.len()) }
+    // Each value is read once: the same numbers set the scale, the line and the labels.
+    let vals: Vec<Vec<Option<f32>>> = []
+    let (low, high) = (3.4e38f32, -3.4e38f32)
+    for s in all {
+        let line: Vec<Option<f32>> = []
+        for i in first..last {
+            let x = s.metric.of(frames[i])
+            if x is .Some(y) {
+                if std.f32.is_finite(y) {
+                    low = std.f32.min(low, y)
+                    high = std.f32.max(high, y)
+                    line.push(.Some(y))
+                    continue
+                }
+            }
+            line.push(.None)
+        }
+        vals.push(line)
+    }
+    let (lo, hi) = match g.scale {
+        .To(top) => (0.0f32, top)
+        .Fit(least) => (0.0f32, nice(std.f32.max(high * 1.05, least)))
+        .Around(least) => {
+            let (l, t) = if low > high { (0.0f32, least) } else { (low, high) }
+            let middle = (l + t) / 2.0
+            let half = std.f32.max((t - l) * 0.65, least / 2.0)
+            (std.f32.max(middle - half, 0.0), middle + half)
+        }
+    }
+    let back = mix(p.bg, g.color, 0.045)
+    let rim = v.style(ui.Style { radius: if g.small { 4.0 } else { 6.0 }, bg: .Some(back), border_w: 1.0, border: .Some(mix(p.line, g.color, 0.55)), clip_children: true })
+    let span = m.span
+    let name = key.clone()
+    let small = g.small
+    v.stack(key, ui.Box { w: px(w), h: px(h), style: rim }) { mut v =>
+        if g.grid {
+            let grid = mix(back, p.line, if small { 0.35 } else { 0.55 })
+            let rows = if small { 2u64 } else { 4 }
+            for i in 1..rows { draw_box(mut v, 0.0, h * i.to_f32() / rows.to_f32(), w, 1.0, grid, 0.0) }
+            // Vertical lines belong to clock time, so they travel with the data.
+            let step = 1200.0f64
+            for s in [600.0f64, 300.0, 60.0, 30.0, 10.0, 5.0] { if span / s <= (if small { 5.0 } else { 14.0 }) { step = s } }
+            let t = std.f64.ceil(start / step) * step
+            while t < m.end {
+                draw_box(mut v, ((t - start) / span).to_f32() * w, 0.0, 1.0, h, grid, 0.0)
+                t += step
+            }
+        }
+        for k in 0..all.len() {
+            let runs = runs_of(vals[k], frames, first, start, span, m.gap, w, h, lo, hi)
+            for r in 0..runs.len() {
+                draw_run(mut v, "$k-$r", runs[r], h, all[k], p, small)
+            }
+        }
+        if !small || !g.left.is_empty() || !g.right.is_empty() {
+            v.stack("labels", ui.Box { w: px(w), h: px(h) }) { mut v =>
+                if small {
+                    draw_text(mut v, g.left, ui.Rect { x: 5.0, y: 2.0, w: w / 2.0, h: 14.0 }, 10.5, p.dim, MONO, .Left)
+                    draw_text(mut v, g.right, ui.Rect { x: w / 2.0, y: 2.0, w: w / 2.0 - 5.0, h: 14.0 }, 10.5, p.dim, MONO, .Right)
+                } else if !(g.axis is .Plain) {
+                    draw_text(mut v, g.axis.text(hi), ui.Rect { x: 7.0, y: 4.0, w: 140.0, h: 15.0 }, 11.0, p.dim, MONO, .Left)
+                    draw_text(mut v, g.axis.text(lo), ui.Rect { x: 7.0, y: h - 19.0, w: 140.0, h: 15.0 }, 11.0, p.dim, MONO, .Left)
+                }
+            }
+        }
+        if !small && last > first {
+            if a.point is .Some(at) { if at.0 == name { point_out(mut v, a, g, all, vals, frames, first, last, start + (at.1 / w).to_f64() * span, m, lo, hi) } }
+        }
+    }
+    let now: Option<f32> = if all.is_empty() { .None } else { all[0].metric.of(a.shown()) }
+    v.describe_label("${g.label}: ${if now is .Some(x) { g.axis.text(x) } else { "not measured" }}")
+    if !small {
+        let on = a.point is .Some(_)
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e => match e.kind {
+            .Move => .Send(.Point(.Some((name.clone(), e.x))))
+            .Leave => if on { .Send(.Point(.None)) } else { .Pass }
+            _ => .Pass
+        } }
+    }
+}
+
+/// The unbroken pieces of a line, as points on the graph.
+fn runs_of(vals: Vec<Option<f32>>, frames: Vec<Snapshot>, first: u64, start: f64, span: f64, most: f64, w: f32, h: f32, lo: f32, hi: f32) -> Vec<Vec<(f32, f32)>> {
+    let runs: Vec<Vec<(f32, f32)>> = []
+    let run: Vec<(f32, f32)> = []
+    let before: Option<f64> = .None
+    for i in 0..vals.len() {
+        let .Some(x) = vals[i] else {
+            before = .None
+            continue
+        }
+        let t = frames[first + i].t
+        let at = (((t - start) / span).to_f32() * w, h - 1.5 - std.f32.clamp((x - lo) / std.f32.max(hi - lo, 1.0e-9), 0.0, 1.0) * (h - 3.0))
+        if !(if before is .Some(b) { t - b <= most } else { false }) && !run.is_empty() { runs.push(std.mem.take(mut run)) }
+        before = .Some(t)
+        let n = run.len()
+        // Several samples on one pixel: keep the peak.
+        if n > 1 && at.0 - run[n - 1].0 < 0.75 { run[n - 1].1 = std.f32.min(run[n - 1].1, at.1) } else { run.push(at) }
+    }
+    if !run.is_empty() { runs.push(run) }
+    runs
+}
+
+fn draw_run(mut v: ui.View<Msg>, key: str, run: Vec<(f32, f32)>, h: f32, s: Series, p: Palette, small: bool) {
+    let n = run.len()
+    if n > 1 && s.fill {
+        let top = s.color.with_alpha(if p.dark { 0.16 } else { 0.16 })
+        let bottom = s.color.with_alpha(0.012)
+        v.stack("fill-$key", ui.Box { h: .Fill }) { mut v =>
+            let tris: Vec<ui.engine.TriInst> = []
+            for i in 1..n {
+                let ((ax, ay), (bx, by)) = (run[i - 1], run[i])
+                tris.push(ui.engine.tri_inst(ax, ay, ax, h, bx, by, top, bottom, top, 1.0, ui.engine.NO_CLIP, 0))
+                tris.push(ui.engine.tri_inst(ax, h, bx, h, bx, by, bottom, bottom, top, 1.0, ui.engine.NO_CLIP, 0))
+            }
+            v.tris(tris)
+        }
+    }
+    let width = if small { 1.3f32 } else { 1.8 }
+    let size = ui.Size { w: std.f32.max(run[n - 1].0, 1.0) + 2.0, h }
+    if n == 1 {
+        v.canvas_static("dot-$key", size) { mut c => c.line(ui.canvas.Pt.new(run[0].0, run[0].1), ui.canvas.Pt.new(run[0].0 + 0.01, run[0].1), ui.canvas.StrokeStyle { width: 3.0, ink: s.color, caps: ui.CAP_ROUND }) }
+        return
+    }
+    for pass in 0u64..2 {
+        // The first pass is the glow.
+        if pass == 0 && (small || !p.glow) { continue }
+        let st = ui.canvas.StrokeStyle { width: if pass == 0 { 6.0 } else { width }, ink: if pass == 0 { s.color.with_alpha(0.055) } else { s.color }, caps: if pass == 0 { 0 } else { ui.CAP_ROUND } }
+        let from = 1u64
+        while from < n {
+            let to = std.num.min(from + STROKES, n)
+            v.canvas_static("line-$key-$pass-$from", size) { mut c =>
+                for i in from..to { c.line(ui.canvas.Pt.new(run[i - 1].0, run[i - 1].1), ui.canvas.Pt.new(run[i].0, run[i].1), st) }
+            }
+            from = to
+        }
+    }
+}
+
+/// What the graph shows at one moment: a line, a dot on every series, and a box with the numbers.
+fn point_out(mut v: ui.View<Msg>, a: State, g: Graph, all: Vec<Series>, vals: Vec<Vec<Option<f32>>>, frames: Vec<Snapshot>, first: u64, last: u64, t: f64, m: Moment, lo: f32, hi: f32) {
+    let p = a.palette
+    let i = std.num.max(index_before(frames, t), first)
+    if i + 1 < last && std.f64.abs(frames[i + 1].t - t) < std.f64.abs(frames[i].t - t) { i += 1 }
+    let at = frames[i].t
+    if std.f64.abs(at - t) > m.gap { return }
+    let x = ((at - (m.end - m.span)) / m.span).to_f32() * g.w
+    let lines: Vec<(str, str, ui.Color)> = []
+    let wide = v.measure_text(datetime(at, a.zone), font(12.0, MONO))
+    for k in 0..all.len() {
+        let shown = if vals[k][i - first] is .Some(y) { g.axis.text(y) } else { "—" }
+        wide = std.f32.max(wide, v.measure_text(all[k].name, font(13.0, BODY)) + v.measure_text(shown, font(13.0, MONO)) + 12.0)
+        lines.push((all[k].name.clone(), shown, all[k].color))
+    }
+    v.stack("point", ui.Box { w: px(g.w), h: px(g.h) }) { mut v =>
+        draw_box(mut v, x, 0.0, 1.0, g.h, p.dim, 0.0)
+        for k in 0..all.len() {
+            if vals[k][i - first] is .Some(y) {
+                let py = g.h - 1.5 - std.f32.clamp((y - lo) / std.f32.max(hi - lo, 1.0e-9), 0.0, 1.0) * (g.h - 3.0)
+                draw_box(mut v, x - 3.0, py - 3.0, 6.0, 6.0, all[k].color, 3.0)
+            }
+        }
+        let (bw, bh) = (wide + 18.0, 24.0 + lines.len().to_f32() * 18.0 + 6.0)
+        let bx = if x + 12.0 + bw < g.w { x + 12.0 } else { std.f32.max(x - 12.0 - bw, 0.0) }
+        let by = std.f32.max(std.f32.min(8.0, g.h - bh), 0.0)
+        draw_frame(mut v, bx, by, bw, bh, p.card, 6.0, 1.0, p.line)
+        draw_text(mut v, datetime(at, a.zone), ui.Rect { x: bx + 9.0, y: by + 4.0, w: wide + 4.0, h: 18.0 }, 12.0, p.dim, MONO, .Left)
+        for k in 0..lines.len() {
+            let (name, shown, c) = lines[k].clone()
+            let y = by + 23.0 + k.to_f32() * 18.0
+            draw_text(mut v, name, ui.Rect { x: bx + 9.0, y, w: wide, h: 18.0 }, 13.0, c, BODY, .Left)
+            draw_text(mut v, shown, ui.Rect { x: bx + 9.0, y, w: wide, h: 18.0 }, 13.0, p.text, MONO, .Right)
+        }
+    }
+}

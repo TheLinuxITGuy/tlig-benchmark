@@ -1,0 +1,261 @@
+/// Colors and fonts.
+namespace tlig
+
+@derive(Copy, Eq)
+pub struct Palette {
+    dark: bool
+    bg: ui.Color
+    panel: ui.Color
+    card: ui.Color
+    line: ui.Color
+    text: ui.Color
+    dim: ui.Color
+    accent: ui.Color
+    cpu: ui.Color
+    kernel: ui.Color
+    mem: ui.Color
+    gpu: ui.Color
+    npu: ui.Color
+    disk: ui.Color
+    net: ui.Color
+    power: ui.Color
+    temp: ui.Color
+    good: ui.Color
+    warn: ui.Color
+    bad: ui.Color
+    glow: bool
+}
+
+fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+
+pub fn dark_palette() -> Palette {
+    Palette {
+        dark: true
+        bg: rgb(0x0b0e13)
+        panel: rgb(0x10141b)
+        card: rgb(0x151a23)
+        line: rgb(0x283142)
+        text: rgb(0xe9eef6)
+        dim: rgb(0x94a1b5)
+        accent: rgb(0x5b9bff)
+        cpu: rgb(0x4ade80)
+        kernel: rgb(0xf87171)
+        mem: rgb(0xc084fc)
+        gpu: rgb(0x60a5fa)
+        npu: rgb(0xf472b6)
+        disk: rgb(0x2dd4bf)
+        net: rgb(0x38bdf8)
+        power: rgb(0xfacc15)
+        temp: rgb(0xfb923c)
+        good: rgb(0x4ade80)
+        warn: rgb(0xfbbf24)
+        bad: rgb(0xf87171)
+        glow: true,
+    }
+}
+
+pub fn light_palette() -> Palette {
+    Palette {
+        dark: false
+        bg: rgb(0xf4f6f9)
+        panel: rgb(0xe9edf3)
+        card: rgb(0xffffff)
+        line: rgb(0xc9d1dd)
+        text: rgb(0x161b24)
+        dim: rgb(0x55617a)
+        accent: rgb(0x1f5fd1)
+        cpu: rgb(0x15803d)
+        kernel: rgb(0xc81e1e)
+        mem: rgb(0x8b2fd6)
+        gpu: rgb(0x1d5fd6)
+        npu: rgb(0xbe1f73)
+        disk: rgb(0x0b7a70)
+        net: rgb(0x0472a8)
+        power: rgb(0x926200)
+        temp: rgb(0xb84a0a)
+        good: rgb(0x15803d)
+        warn: rgb(0x926200)
+        bad: rgb(0xc81e1e)
+        glow: false,
+    }
+}
+
+pub fn mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(a, b, std.f32.clamp(t, 0.0, 1.0)) }
+
+/// The colors for these settings; `system` are those of the desktop's theme, if it has one.
+pub fn make_palette(s: Settings, system: Option<Palette>) -> Palette {
+    let p = match s.tint {
+        .System => system ?? dark_palette()
+        .Light => light_palette()
+        .Dark => dark_palette()
+        .Green => mono(0.36, 0.75)
+        .Amber => mono(0.11, 0.85)
+        .Blue => mono(0.58, 0.72)
+        .Red => mono(0.0, 0.75)
+        .Purple => mono(0.77, 0.6)
+        .Mono => mono(0.0, 0.0)
+    }
+    if s.saturation != 7 {
+        let k = s.saturation.to_f32() / 7.0
+        p = p.each({ c => saturated(c, k) })
+    }
+    if s.high_contrast {
+        let ink = rgb(if p.dark { 0xffffff } else { 0x000000 })
+        let paper = rgb(if p.dark { 0x000000 } else { 0xffffff })
+        p = Palette { bg: paper, panel: paper, card: paper, text: ink, dim: ink, line: ink, glow: false, ..p }
+    }
+    p.glow = p.glow && s.glow
+    p
+}
+
+fn Palette.each(p: Palette, f: (ui.Color) -> ui.Color) -> Palette {
+    Palette {
+        dark: p.dark, glow: p.glow
+        bg: f(p.bg), panel: f(p.panel), card: f(p.card), line: f(p.line), text: f(p.text), dim: f(p.dim), accent: f(p.accent)
+        cpu: f(p.cpu), kernel: f(p.kernel), mem: f(p.mem), gpu: f(p.gpu), npu: f(p.npu), disk: f(p.disk), net: f(p.net)
+        power: f(p.power), temp: f(p.temp), good: f(p.good), warn: f(p.warn), bad: f(p.bad)
+    }
+}
+
+/// How much a processor or a drive is used, as a color.
+pub fn Palette.load(p: Palette, pct: f32) -> ui.Color { if pct >= 90.0 { p.bad } else if pct >= 70.0 { p.warn } else { p.good } }
+
+/// Hue, saturation and value, all from 0 to 1. The value is linear, so dark ones are smaller than
+/// they look.
+pub fn hsv(h: f32, s: f32, v: f32) -> ui.Color {
+    let six = (h - std.f32.floor(h)) * 6.0
+    let part = six - std.f32.floor(six)
+    let low = v * (1.0 - s)
+    let down = v * (1.0 - s * part)
+    let up = v * (1.0 - s * (1.0 - part))
+    let (r, g, b): (f32, f32, f32) = if six < 1.0 { (v, up, low) } else if six < 2.0 { (down, v, low) } else if six < 3.0 { (low, v, up) }
+        else if six < 4.0 { (low, down, v) } else if six < 5.0 { (up, low, v) } else { (v, low, down) }
+    ui.Color { r, g, b, a: 1.0 }
+}
+
+/// The same color with `k` times its saturation.
+fn saturated(c: ui.Color, k: f32) -> ui.Color {
+    let most = std.f32.max(c.r, std.f32.max(c.g, c.b))
+    let least = std.f32.min(c.r, std.f32.min(c.g, c.b))
+    if most <= 0.0 || most <= least { return c }
+    let s = (most - least) / most
+    // Moving each part away from the largest keeps hue and value as they are.
+    let to = std.f32.clamp(s * k, 0.0, 1.0) / s
+    ui.Color { r: most - (most - c.r) * to, g: most - (most - c.g) * to, b: most - (most - c.b) * to, a: c.a }
+}
+
+/// One phosphor color. Readings differ in brightness instead of hue.
+fn mono(h: f32, s: f32) -> Palette {
+    Palette {
+        dark: true, glow: true
+        bg: hsv(h, s * 0.9, 0.006), panel: hsv(h, s * 0.9, 0.009), card: hsv(h, s * 0.9, 0.013), line: hsv(h, s * 0.8, 0.06)
+        text: hsv(h, s * 0.25, 0.86), dim: hsv(h, s * 0.5, 0.36), accent: hsv(h, s * 0.9, 0.65)
+        cpu: hsv(h, s * 0.9, 0.8), kernel: hsv(h, s * 0.7, 0.32), mem: hsv(h, s * 0.85, 0.7), gpu: hsv(h, s * 0.8, 0.6), npu: hsv(h, s * 0.8, 0.55)
+        disk: hsv(h, s * 0.9, 0.7), net: hsv(h, s * 0.85, 0.62), power: hsv(h, s * 0.7, 0.9), temp: hsv(h, s * 0.6, 0.82)
+        good: hsv(h, s * 0.9, 0.7), warn: hsv(h, s * 0.6, 0.85), bad: hsv(h, s * 0.2, 1.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Omarchy
+// ---------------------------------------------------------------------------
+
+/// The current Omarchy theme file, or an empty text on other desktops.
+pub fn omarchy_theme(vars: Vars) -> str needs { std.sys.Fs } {
+    for dir in [vars.state_home(), vars.config_home()] {
+        if read(join(dir, "omarchy/current/theme/colors.toml")) is .Some(text) { return text.clone() }
+    }
+    ""
+}
+
+/// A color written as `#rrggbb` (or `#rgb`, `#rrggbbaa`) after `key =`.
+fn theme_color(text: str, key: str) -> Option<ui.Color> {
+    for l in text.lines() {
+        let .Some((k, v)) = cut(l, "=") else { continue }
+        if k.trim() != key { continue }
+        let .Some(hex) = after(v.trim().trim_matches("\""), "#") else { return .None }
+        let six = if hex.len == 3 { "${hex[0..1]}${hex[0..1]}${hex[1..2]}${hex[1..2]}${hex[2..3]}${hex[2..3]}" } else if hex.len == 6 || hex.len == 8 { hex[0..6].clone() } else { return .None }
+        let .Some(n) = parse_base(six, 16) else { return .None }
+        return .Some(rgb(n.to_u32()))
+    }
+    .None
+}
+
+/// The first of these colors that can be read on `bg`. Themes reuse colors freely; a reading must
+/// still stand out from the background.
+fn pick(t: str, bg: ui.Color, text: ui.Color, keys: [str], or: ui.Color) -> ui.Color {
+    for k in keys {
+        let .Some(c) = theme_color(t, k) else { continue }
+        if contrast(c, bg) < 3.0 { continue }
+        // Themes pick these for large blocks of color; here they are also text.
+        for _ in 0..12 { if contrast(c, bg) < 5.0 { c = mix(c, text, 0.1) } }
+        return c
+    }
+    or
+}
+
+/// The palette an Omarchy theme file describes.
+pub fn omarchy_palette(t: str) -> Option<Palette> {
+    let .Some(bg) = theme_color(t, "background") else { return .None }
+    let .Some(text) = theme_color(t, "foreground") else { return .None }
+    let dark = luma(bg) < luma(text)
+    let base = if dark { dark_palette() } else { light_palette() }
+    let black = rgb(0x000000)
+    .Some(Palette {
+        dark, bg, text
+        panel: theme_color(t, "dark_background") ?? theme_color(t, "color0") ?? mix(bg, black, 0.2)
+        card: theme_color(t, "lighter_background") ?? mix(bg, text, 0.05)
+        line: mix(bg, text, 0.2)
+        dim: mix(bg, text, 0.68)
+        accent: pick(t, bg, text, ["accent", "blue", "color4"], base.accent)
+        cpu: pick(t, bg, text, ["bright_green", "green", "color2"], base.cpu)
+        kernel: pick(t, bg, text, ["red", "bright_red", "color1"], base.kernel)
+        mem: pick(t, bg, text, ["bright_magenta", "magenta", "color5"], base.mem)
+        gpu: pick(t, bg, text, ["bright_blue", "blue", "color4"], base.gpu)
+        npu: pick(t, bg, text, ["bright_magenta", "color13"], base.npu)
+        disk: pick(t, bg, text, ["cyan", "color6"], base.disk)
+        net: pick(t, bg, text, ["bright_cyan", "blue", "color14"], base.net)
+        power: pick(t, bg, text, ["yellow", "color3"], base.power)
+        temp: pick(t, bg, text, ["orange", "bright_yellow", "color11"], base.temp)
+        good: pick(t, bg, text, ["green", "bright_green", "color2"], base.good)
+        warn: pick(t, bg, text, ["yellow", "color3"], base.warn)
+        bad: pick(t, bg, text, ["red", "bright_red", "color1"], base.bad)
+        glow: dark
+    })
+}
+
+/// How bright a color is, from 0 to 1.
+fn luma(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// How well two colors can be told apart, from 1 to 21.
+pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let x = luma(a) + 0.05
+    let y = luma(b) + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+// ---------------------------------------------------------------------------
+// Fonts
+// ---------------------------------------------------------------------------
+
+pub const BODY: u8 = 16
+pub const BOLD: u8 = 17
+pub const HEADING: u8 = 18
+pub const MONO: u8 = 19
+pub const SYMBOLS: u8 = 20
+
+/// Each face with its file and what stands in for it when the file isn't there.
+const FACES: [(u8, str, str); 5] = [
+    (BODY, "Barlow-Regular.ttf", "sans-serif"), (BOLD, "Barlow-SemiBold.ttf", "sans-serif:bold"), (HEADING, "ChakraPetch-SemiBold.ttf", "sans-serif:bold"),
+    (MONO, "IBMPlexMono-Medium.ttf", "monospace"), (SYMBOLS, "Phosphor.ttf", "sans-serif"),
+]
+
+/// The folder with fonts and pictures: installed next to the program, or in the source tree.
+pub fn share_dir() -> str needs { std.sys.Fs } {
+    let program = link_to("/proc/self/exe") ?? ""
+    let dir = parent(program) ?? "/"
+    for d in ["$dir/../share/$BIN", "$dir/assets", "$dir/../assets", "assets", "/usr/local/share/$BIN", "/usr/share/$BIN"] {
+        if is_file("$d/fonts/Barlow-Regular.ttf") { return absolute(d) }
+    }
+    "/usr/share/$BIN"
+}

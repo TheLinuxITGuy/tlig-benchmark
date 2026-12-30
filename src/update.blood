@@ -1,0 +1,33 @@
+/// Looks for a newer release on GitHub. Sends nothing about this computer.
+namespace tlig
+
+pub fn releases_page() -> str { "$REPOSITORY/releases" }
+
+/// The newest version's number, or nothing when this is it.
+pub fn check_update() -> Option<str> needs { std.sys.Process } fails { Failure } {
+    let url = REPOSITORY.replace("https://github.com/", "https://api.github.com/repos/")
+    // The status goes on a line of its own after the answer.
+    let answer = try {
+        run(["curl", "-sSL", "-m", "10", "-A", BIN.clone(), "-H", "Accept: application/vnd.github+json", "-w", "\n%{http_code}", "$url/releases/latest"])?
+    } catch { e => fail Failure { message: "Couldn't reach GitHub: ${e.message}" } }
+    let (body, status) = cut_last(answer.trim(), "\n") ?? ("", answer.trim().clone())
+    if status == "404" { fail Failure { message: "No release has been published yet." } }
+    if status != "200" { fail Failure { message: "Couldn't reach GitHub: status $status" } }
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => fail Failure { message: "GitHub sent an answer this version doesn't understand." } }
+    let name = text_in(v, "tag_name")
+    let tag = after(name, "v") ?? name
+    if newer(tag, VERSION) { .Some(tag) } else { .None }
+}
+
+fn newer(a: str, b: str) -> bool {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0..std.num.max(x.len(), y.len()) {
+        if i >= y.len() { return true }
+        if i >= x.len() { return false }
+        let p = parse_number(x[i]) ?? 0
+        let q = parse_number(y[i]) ?? 0
+        if p != q { return p > q }
+    }
+    false
+}

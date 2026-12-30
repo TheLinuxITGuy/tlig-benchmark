@@ -1,0 +1,174 @@
+/// App names and icons from installed .desktop files, loaded in the background.
+namespace tlig
+
+/// A name that a program, a window or an app id goes by, with the app's own name and which of the
+/// pictures is its icon.
+pub struct DesktopEntry { key: str, name: str, picture: Option<u64> }
+
+pub struct Picture { w: u64, h: u64, rgba: Vec<u8> }
+
+pub struct AppIcons {
+    names: Map<str, (str, Option<u64>)> = Map.new(),
+    /// Waiting to be handed to the graphics card, and those that were.
+    pictures: Vec<Picture> = [],
+    images: Vec<ui.ImageId> = [],
+    at: u64 = 0,
+    busy: bool = false,
+}
+
+fn AppIcons.due(mut a: AppIcons, now: u64) -> bool {
+    if a.busy || (a.at != 0 && now - a.at < 600000000000) { return false }
+    a.busy = true
+    a.at = now
+    true
+}
+
+fn AppIcons.take(mut a: AppIcons, move entries: Vec<DesktopEntry>, move pictures: Vec<Picture>) {
+    a.busy = false
+    a.names = Map.new()
+    for e in entries { let _ = a.names.put(e.key.clone(), (e.name.clone(), e.picture)) }
+    a.pictures = move pictures
+}
+
+/// Tries each name and returns the app's own name and icon.
+pub fn AppIcons.find(a: AppIcons, keys: [str]) -> Option<(str, Option<ui.ImageId>)> {
+    for k in keys {
+        if k.is_empty() { continue }
+        let .Some((name, picture)) = a.names.get_cloned_str(k.lower()) else { continue }
+        let image: Option<ui.ImageId> = if picture is .Some(i) { if i < a.images.len() { .Some(a.images[i]) } else { .None } } else { .None }
+        return .Some((name, image))
+    }
+    .None
+}
+
+pub fn AppIcons.image(a: AppIcons, keys: [str]) -> Option<ui.ImageId> {
+    if a.find(keys) is .Some((_, i)) { i } else { .None }
+}
+
+/// "env X=1 /usr/bin/foo --bar %U" -> "foo"
+pub fn program_in(exec: str) -> str {
+    for word in exec.words_views() {
+        let w = "$word".trim_matches("\"").clone()
+        if w == "env" || w.contains("=") || w.starts_with("-") { continue }
+        return last_part(w)
+    }
+    ""
+}
+
+/// Launchers that all start the same program: their name isn't the program's.
+const LAUNCHERS: [str; 9] = ["xdg-terminal-exec", "sh", "bash", "env", "flatpak", "python", "python3", "omarchy-launch-webapp", "gtk-launch"]
+
+pub fn load_icons(vars: Vars) -> (Vec<DesktopEntry>, Vec<Picture>) needs { std.sys.Fs } {
+    let home = vars.home()
+    let shares: Vec<str> = ["$home/.local/share", "$home/.local/share/flatpak/exports/share", "/var/lib/flatpak/exports/share", "/usr/local/share", "/usr/share", "/var/lib/snapd/desktop"]
+    let entries: Vec<DesktopEntry> = []
+    let pictures: Vec<Picture> = []
+    let known: Map<str, u64> = Map.new()
+    let done: Map<str, Option<u64>> = Map.new()
+    for s in shares {
+        let dir = join(s, "applications")
+        let count = 0u64
+        for file in names_in(dir) {
+            if !file.ends_with(".desktop") || count >= 2000 { continue }
+            count += 1
+            let .Some(text) = read(join(dir, file)) else { continue }
+            let .Some(name) = desktop_key(text, "Name") else { continue }
+            let icon = desktop_key(text, "Icon") ?? ""
+            let picture = done.get_cloned_str(icon) ?? .None
+            if !done.contains_str(icon) {
+                if find_icon(shares, icon) is .Some(path) {
+                    if read_picture(path) is .Some(p) {
+                        picture = .Some(pictures.len())
+                        pictures.push(p.clone())
+                    }
+                }
+                let _ = done.put(icon, picture)
+            }
+            let id = file[0..file.len - 8].lower()
+            let line = desktop_key(text, "Exec") ?? ""
+            let exec = program_in(line).lower()
+            if LAUNCHERS.any({ l => l == exec }) || line.contains("--app=") { exec = "" }
+            let hidden = desktop_key(text, "NoDisplay") == .Some("true")
+            let short = if cut_last(id, ".") is .Some((_, last)) { last.clone() } else { id.clone() }
+            for k in [id, short, (desktop_key(text, "StartupWMClass") ?? "").lower(), exec] {
+                if k.is_empty() || known.contains_str(k) { continue }
+                // A hidden entry only names what nothing else does.
+                if !hidden { let _ = known.put(k.clone(), 1) }
+                entries.push(DesktopEntry { key: k.clone(), name: name.clone(), picture })
+            }
+        }
+    }
+    // The first entry for a name counts, so it has to be put in last.
+    entries.reverse()
+    (entries, pictures)
+}
+
+fn find_icon(shares: Vec<str>, icon: str) -> Option<str> needs { std.sys.Fs } {
+    if icon.is_empty() { return .None }
+    if icon.starts_with("/") { return .Some(icon.clone()) }
+    for s in shares {
+        for theme in ["hicolor", "Yaru", "Adwaita", "breeze"] {
+            if !exists("$s/icons/$theme") { continue }
+            for size in ["48x48", "64x64", "scalable", "128x128", "256x256", "32x32", "512x512"] {
+                for ext in ["png", "svg"] {
+                    let p = "$s/icons/$theme/$size/apps/$icon.$ext"
+                    if is_file(p) { return .Some(p) }
+                }
+            }
+        }
+    }
+    for ext in ["png", "svg"] { if is_file("/usr/share/pixmaps/$icon.$ext") { return .Some("/usr/share/pixmaps/$icon.$ext") } }
+    .None
+}
+
+/// A picture no larger than 48 by 48, or nothing if it can't be read.
+pub fn read_picture(path: str) -> Option<Picture> needs { std.sys.Fs } {
+    if (file_size(path) ?? 0) > 8388608 { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    picture_from(bytes, path.ends_with(".svg"), 48)
+}
+
+/// Unpacks a picture and makes it fit in a square of `most` by `most`.
+pub fn picture_from(bytes: [u8], drawing: bool, most: u64) -> Option<Picture> {
+    if drawing {
+        let .Ok(s) = try svg.render(bytes, most, most) else { return .None }
+        return .Some(Picture { w: s.width, h: s.height, rgba: s.pixels.clone() })
+    }
+    let .Ok(i) = try image.decode(bytes, image.Caps { max_pixels: 4194304 }) else { return .None }
+    let (w, h) = (i.w.to_u64(), i.h.to_u64())
+    if w == 0 || h == 0 { return .None }
+    .Some(shrunk(i.pixels, w, h, most))
+}
+
+/// Averages the pixels that fall on one, weighted by how opaque they are.
+fn shrunk(rgba: [u8], w: u64, h: u64, most: u64) -> Picture {
+    let large = std.num.max(w, h)
+    if large <= most { return Picture { w, h, rgba: rgba.to_vec() } }
+    let nw = std.num.max(w * most / large, 1)
+    let nh = std.num.max(h * most / large, 1)
+    let out: Vec<u8> = []
+    for y in 0..nh {
+        let (y0, y1) = (y * h / nh, std.num.max((y + 1) * h / nh, y * h / nh + 1))
+        for x in 0..nw {
+            let (x0, x1) = (x * w / nw, std.num.max((x + 1) * w / nw, x * w / nw + 1))
+            let (r, g, b, a, n) = (0u64, 0u64, 0u64, 0u64, 0u64)
+            for v in y0..y1 {
+                for u in x0..x1 {
+                    let at = (v * w + u) * 4
+                    let alpha = rgba[at + 3].to_u64()
+                    r += rgba[at].to_u64() * alpha
+                    g += rgba[at + 1].to_u64() * alpha
+                    b += rgba[at + 2].to_u64() * alpha
+                    a += alpha
+                    n += 1
+                }
+            }
+            let d = std.num.max(a, 1)
+            out.push((r / d).to_u8())
+            out.push((g / d).to_u8())
+            out.push((b / d).to_u8())
+            out.push((a / n).to_u8())
+        }
+    }
+    Picture { w: nw, h: nh, rgba: out }
+}

@@ -1,0 +1,138 @@
+namespace tlig
+
+/// The window drawn for `a`, without a screen.
+fn drawn(a: State) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(8192, a.w, a.h)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, draw)
+    scene
+}
+
+fn built_in() -> Vec<Skin> {
+    let out: Vec<Skin> = []
+    for j in BUILT_IN { if (try Skin.parse(j)) is .Ok(s) { out.push(s) } }
+    out
+}
+
+/// How much is on a page.
+fn parts_of(a: State) -> u64 {
+    let scene = drawn(a)
+    defer scene.close()
+    scene.node_count()
+}
+
+test "every page draws" {
+    for (page, _name, _icon) in PAGES { assert parts_of(sample_state(dark_settings(), page)) > 40 }
+}
+
+// The smallest window with the largest text is where things break first.
+test "every page fits a small window" {
+    for (page, _name, _icon) in PAGES {
+        let a = sample_state(dark_settings(), page)
+        a.w = 360.0
+        a.h = 240.0
+        assert parts_of(a) > 20
+    }
+}
+
+// A computer with no sensors, graphics card or disks must say so, not show zeros.
+test "missing hardware draws on every page" {
+    for (page, _name, _icon) in PAGES {
+        let a = State.open_with(Vars {}, dark_settings(), false)
+        a.measured(Snapshot { t: T0, generation: 1 }, [Snapshot { t: T0, generation: 1 }])
+        a.update(.Open(page))
+        assert parts_of(a) > 30
+        a.latest = Snapshot {}
+        a.hist = []
+        assert parts_of(a) > 30
+    }
+}
+
+test "every theme and language draws" {
+    let a = sample_state(dark_settings(), .Summary)
+    for (t, _name) in TINTS {
+        a.settings.tint = t
+        a.recolor()
+        assert parts_of(a) > 60
+    }
+    for (code, _name) in LANGUAGES {
+        let b = sample_state(Settings { language: code.clone() }, .Settings)
+        assert parts_of(b) > 60
+    }
+}
+
+test "the screensaver draws" {
+    let a = sample_state(dark_settings(), .Summary)
+    a.update(.Saver(true))
+    let now = 1000000000u64
+    for _i in 0u64..120 { now += 16000000; a.tick(now, T0) }
+    assert parts_of(a) > 5
+    a.update(.Saver(false))
+    assert a.saver is .None
+}
+
+test "every skin fits its window" {
+    assert built_in().len() == 7
+    for k in built_in() {
+        let a = sample_state(dark_settings(), .Summary)
+        a.pop = Popout { skins: [k.clone()] }
+        a.palette = skin_palette(a.palette, k)
+        for folded in [false, true] {
+            a.pop.folded = folded
+            let size = k.window_size(folded)
+            assert size.w == POPOUT_W && size.h > 60.0 && size.h < 640.0
+            let scene = ui.Scene.open<Msg>(4096, size.w, size.h)
+            scene.prefer(.Instant)
+            let shell = ui.Window.headless(.Dark)
+            let _ = scene.step_with(a, mut shell, ui.OutlineText {}, { s, mut v => popout_view(s, mut v) })
+            assert scene.node_count() > 10
+            scene.close()
+        }
+        if k.round() {
+            let b = skin_back(k, a.palette, .None, k.window_size(false), 1.0)
+            assert b.w == 300 && b.h == 300 && b.rgba.len() == 360000
+            // Nothing in the corners, everything in the middle.
+            assert b.rgba[3] == 0 && b.rgba[(150 * 300 + 150) * 4 + 3] > 200
+        }
+    }
+}
+
+test "ending a process asks first" {
+    let a = sample_state(dark_settings(), .Processes)
+    let id = ProcId { pid: 2100, start: 210000 }
+    a.update(.Select(id))
+    assert a.proc == .Some(id)
+    a.asks = []
+    a.update(a.process_deed("2100:210000", "End"))
+    assert a.question is .Some(_) && a.asks.is_empty()
+    a.update(.No)
+    assert a.question is .None && a.asks.is_empty()
+}
+
+test "the popout remembers a skin and moves" {
+    let a = sample_state(dark_settings(), .Summary)
+    a.pop = Popout { skins: built_in(), origin: .Some(ui.app.Point { x: 10.0, y: 20.0 }), corner: "top-right" }
+    a.asks = []
+    a.update(.Pop(.Skin(3)))
+    assert a.pop.skin == 3 && a.asks.len() == 1
+    a.update(.Pop(.Move { dx: 5.0, dy: -4.0 }))
+    assert a.pop.origin == .Some(ui.app.Point { x: 15.0, y: 16.0 })
+    a.update(.Pop(.Corner("bottom-left")))
+    assert a.pop.corner == "bottom-left" && a.pop.again && a.closing
+    assert popout_menu(a).len() == 7 + 5 + 3
+}
+
+test "a menu closes with Escape" {
+    let a = sample_state(dark_settings(), .Processes)
+    let shell = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(8192, a.w, a.h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    // While a menu is open the window's own keys are off, so the menu has to bind Escape itself.
+    let menu = Menu { x: 400.0, y: 250.0, items: [MenuItem { label: "One" }, MenuItem { label: "Two" }] }
+    a.update(.Menu(menu))
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Escape }, draw, { mut a, move m, move c => a.update(m); c })
+    assert a.menu is .None
+}

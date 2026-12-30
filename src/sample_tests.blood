@@ -1,0 +1,195 @@
+/// A made-up computer for the tests of the window.
+namespace tlig
+
+const T0: f64 = 1766400000.0
+const GB: u64 = 1073741824
+const MB: u64 = 1048576
+
+fn wave(t: f64, period: f64, phase: f64) -> f32 { std.f64.sin((t / period + phase) * 6.283185307179586).to_f32() * 0.5 + 0.5 }
+
+fn power_of(x: f32, n: u64) -> f32 { let r = 1.0f32; for _i in 0..n { r *= x }; r }
+
+fn made_up_proc(pid: i32, ppid: i32, name: str, app: str, cpu: f32, mb: u64, disk: f32, net: f32, gpu: f32) -> Proc {
+    let root = ppid == 2 || pid < 600
+    let kernel = ppid == 2 || pid == 2
+    Proc {
+        pid, ppid, start: pid.to_u64() * 100
+        facts: ProcFacts {
+            name: name.clone()
+            cmdline: if kernel { "" } else { "/usr/bin/$name --example" }
+            exe: if kernel { "" } else { "/usr/bin/$name" }
+            user: if root { "root" } else { "sam" }
+            uid: if root { 0 } else { 1000 }
+            kernel
+            app: if app.is_empty() { .None } else { .Some(app.clone()) }
+        }
+        state: if cpu > 5.0 { "R" } else { "S" }
+        cpu, mem: mb * MB, threads: 1 + (pid % 37).to_u32()
+        nice: if name == "btrfs-cleaner" { 5 } else { 0 }
+        cpu_time: cpu.to_f64() * 90.0, faults: pid.to_u64() * 311
+        read_bps: if root { .Denied("/proc") } else { .Ok(disk * 0.7) }
+        write_bps: if root { .Denied("/proc") } else { .Ok(disk * 0.3) }
+        net_bps: .Ok(net), gpu: if root { .Unsupported } else { .Ok(gpu) }
+    }
+}
+
+/// The readings after `i` seconds.
+fn made_up(i: u64) -> Snapshot {
+    let t = T0 + i.to_f64()
+    let busy = 18.0 + wave(t, 47.0, 0.0) * 30.0 + (if i % 70 > 52 { 34.0f32 } else { 0.0 }) + wave(t, 5.0, 0.3) * 7.0
+    let cores: Vec<Core> = []
+    for c in 0u64..16 {
+        let u = std.f32.min(busy * (0.45 + wave(t, 9.0 + c.to_f64(), c.to_f64() * 0.17) * 1.1), 100.0)
+        cores.push(Core { usage: u, kernel: u * 0.22, mhz: .Some(1400.0 + u * 32.0), kind: if c < 8 { .Performance } else { .Efficiency } })
+    }
+    let gpu = 12.0 + wave(t, 31.0, 0.4) * 55.0
+    let rx = 4.0e5 + power_of(wave(t, 23.0, 0.1), 3) * 1.4e7
+    let tx = 6.0e4 + power_of(wave(t, 17.0, 0.6), 4) * 2.4e6
+    let rd = 2.0e6 + power_of(wave(t, 41.0, 0.2), 5) * 4.2e8
+    let wr = 1.0e6 + power_of(wave(t, 29.0, 0.7), 4) * 1.8e8
+    let k = busy / 60.0
+    Snapshot {
+        t, generation: i + 1
+        cpu: Cpu { usage: .Some(busy), kernel: .Some(busy * 0.22), cores, mhz: .Some(1900.0 + busy * 24.0), max_mhz: .Some(4700.0), load: .Some([busy / 9.0, 3.2, 2.6]), processes: 431, threads: 2718, ctx_per_s: .Some(14300.0 + busy * 210.0), uptime: 273912.0 + i.to_f64() }
+        mem: Memory {
+            total: 32 * GB, used: (11.6e9 + wave(t, 90.0, 0.0).to_f64() * 1.9e9).to_u64(), available: 20 * GB, free: 5 * GB, cached: 14 * GB, buffers: 300 * MB, dirty: 12 * MB, slab: 900 * MB, anon: 9 * GB, shared: GB
+            committed: 19 * GB, commit_limit: 48 * GB, swap_total: 16 * GB, swap_used: GB, compressed: .Some(Pair { a: GB, b: 280 * MB }), page_in_bps: .Some(rd * 0.8), page_out_bps: .Some(wr * 0.8)
+        }
+        pressure: .Some(Pressure { cpu: k * 4.0, memory: 0.0, io: 0.6 })
+        disks: [
+            Disk { name: "nvme0n1", read_bps: .Some(rd), write_bps: .Some(wr), busy: .Some((rd + wr) / 7.0e6), response_ms: .Some(0.12 + k * 0.1), read_total: 814 * GB, write_total: 1220 * GB }
+            Disk { name: "sda", read_bps: .Some(0.0), write_bps: .Some(3.0e5), busy: .Some(1.4), response_ms: .Some(6.2), read_total: 90 * GB, write_total: 41 * GB }
+        ]
+        nets: [
+            Net { name: "wlan0", physical: true, rx_bps: .Some(rx), tx_bps: .Some(tx), rx_total: 38 * GB, tx_total: 6 * GB }
+            Net { name: "eth0", physical: true, rx_bps: .Some(0.0), tx_bps: .Some(0.0) }
+            Net { name: "tun0", physical: false, rx_bps: .Some(rx * 0.2), tx_bps: .Some(tx * 0.2), rx_total: 2 * GB, tx_total: GB }
+        ]
+        gpus: [Gpu { name: "Radeon RX 7800 XT", driver: "amdgpu", busy: .Ok(gpu), vram_used: .Some(5 * GB), vram_total: .Some(16 * GB), shared_used: .Some(420 * MB), shared_total: .Some(15 * GB), mhz: .Some(900.0 + gpu * 15.0), mem_mhz: .Some(2425.0), watts: .Some(24.0 + gpu * 1.7), temp: .Some(44.0 + gpu * 0.25), fan_rpm: .Some(640.0 + gpu * 8.0) }]
+        temps: [
+            Temp { chip: "k10temp", label: "Tctl", celsius: 46.0 + busy * 0.42, critical: .Some(100.0), cpu: true }
+            Temp { chip: "amdgpu", label: "edge", celsius: 44.0 + gpu * 0.25, critical: .Some(105.0) }
+            Temp { chip: "nvme", label: "Composite", celsius: 41.0 + k * 5.0, critical: .Some(84.8) }
+        ]
+        fans: [Fan { label: "CPU fan", rpm: 900.0 + busy * 12.0 }, Fan { label: "Case fan", rpm: 720.0 }]
+        power: Power {
+            watts: .Ok(14.0 + busy * 0.62), source: "CPU package", domains: [Pair { a: "CPU package", b: 14.0 + busy * 0.62 }, Pair { a: "CPU cores", b: 6.0 + busy * 0.5 }], on_ac: .Some(true)
+            batteries: [Battery { name: "BAT0", percent: 83.0, status: "Charging", watts: .Some(31.0), health: .Some(94.0), cycles: .Some(112), full_wh: .Some(67.4) }]
+            profile: .Some("balanced"), governor: .Some("powersave"), driver: .Some("amd-pstate-epp"), preference: .Some("balance_performance"), boost: .Some(true)
+        }
+        procs: [
+            made_up_proc(1, 0, "systemd", "", 0.1, 14, 0.0, 0.0, 0.0), made_up_proc(2, 0, "kthreadd", "", 0.0, 0, 0.0, 0.0, 0.0), made_up_proc(71, 2, "kworker/u64:3", "", 0.6 * k, 0, 0.0, 0.0, 0.0)
+            made_up_proc(402, 1, "systemd-journald", "", 0.1, 48, 0.0, 0.0, 0.0), made_up_proc(511, 1, "NetworkManager", "", 0.1, 22, 0.0, 2.0e3, 0.0), made_up_proc(900, 1, "compositor", "", 3.1 * k, 310, 0.0, 0.0, gpu * 0.18)
+            made_up_proc(1400, 900, "firefox", "app-firefox", 9.0 * k, 1240, 1.0e6, rx * 0.7, gpu * 0.1), made_up_proc(1466, 1400, "firefox", "app-firefox", 5.2 * k, 860, 0.0, 0.0, 0.0), made_up_proc(1490, 1400, "firefox", "app-firefox", 1.2 * k, 430, 0.0, 0.0, 0.0)
+            made_up_proc(2100, 900, "blender", "app-blender", 21.0 * k, 3870, rd * 0.6, 0.0, gpu * 0.55), made_up_proc(2500, 900, "code", "app-code", 2.4 * k, 940, 2.0e5, 3.0e3, 1.0), made_up_proc(2533, 2500, "rust-analyzer", "app-code", 6.8 * k, 2210, 4.0e6, 0.0, 0.0)
+            made_up_proc(3100, 900, "obs", "app-obs", 5.5 * k, 620, wr * 0.8, tx * 0.8, gpu * 0.12), made_up_proc(3600, 1, "pipewire", "", 0.7 * k, 34, 0.0, 0.0, 0.0), made_up_proc(3711, 1, "syncthing", "", 0.5 * k, 120, 6.0e5, 9.0e4, 0.0)
+        ]
+    }
+}
+
+fn made_up_facts() -> Facts {
+    let module = MemoryModule { size: 16 * GB, kind: "DDR5", form: "DIMM", speed: 6400, maker: "Example", part: "EX16", slot: "A2" }
+    Facts {
+        sections: [
+            Section { title: "Operating system", rows: [("Name", "Example Linux"), ("Kernel", "7.3.10"), ("Desktop", "Hyprland (Wayland)"), ("Started", "3 days ago")] }
+            Section { title: "Computer", rows: [("Model", "Example Desktop"), ("Firmware", "1.08"), ("Secure Boot", "Off")] }
+            Section { title: "Processor", rows: [("Model", "Example 8 Core Processor"), ("Cores", "8"), ("Threads", "16"), ("Features", "AVX2, AVX512, AES, SHA, FMA")] }
+            Section { title: "Memory", rows: [("Installed", "32 GB"), ("Type", "DDR5"), ("Speed", "6400 MT/s")] }
+            Section { title: "Graphics", rows: [("Model", "Radeon RX 7800 XT"), ("Driver", "amdgpu"), ("Vulkan", "1.4")] }
+            Section { title: "Storage", rows: [("nvme0n1", "2.0 TB NVMe SSD"), ("sda", "4.0 TB hard disk")] }
+        ]
+        cpu: CpuFacts { model: "Example 8 Core Processor", sockets: 1, cores: 8, threads: 16, l1: .Some(524288), l2: .Some(8 * MB), l3: .Some(32 * MB), virtualization: "AMD-V", features: ["AVX2", "AES", "SHA"] }
+        memory: MemoryFacts { modules: [module.clone(), module.clone()], slots: 4 }
+        disks: [DiskFacts { name: "nvme0n1", model: "Example NVMe 2TB", size: 2000000000000, kind: "NVMe SSD", system: true, mounts: [Mount { path: "/", fs: "btrfs", size: 1990000000000, used: 870000000000 }], smart: [("Power on hours", "2,114"), ("Spare", "100%")], healthy: .Some(true) }]
+        nets: [NetFacts { name: "wlan0", kind: "Wi-Fi", mac: "02:00:00:00:00:01", ipv4: ["192.0.2.20/24"], ipv6: ["2001:db8::20/64"], speed: .Some("1200 Mbit/s"), up: true, wifi: [("Network", "Example"), ("Signal", "78%")], driver: "iwlwifi" }]
+    }
+}
+
+fn made_up_report(k: f64, when: f64) -> Report {
+    let r = Report { when, version: "1.0.0", cpu: "Example 8 Core Processor", gpu: "Radeon RX 7800 XT", disk: "/home", conditions: "balanced profile, 46 °C at start" }
+    let i = 0u64
+    for t in TESTS {
+        let f = k * (1.1 + std.f64.sin(i.to_f64() * 1.7) * 0.45)
+        r.results.push(Measurement { id: t.id.clone(), value: .Some(if t.lower_is_better { t.reference / f } else { t.reference * f }), spread: 1.0 + (i % 5).to_f64() })
+        i += 1
+    }
+    r
+}
+
+fn made_up_folder(name: str, gb: f64, children: Vec<Node>) -> Node { Node { name: name.clone(), size: (gb * 1.0e9).to_u64(), files: (gb * 700.0).to_u64(), dir: true, children: children.clone() } }
+
+fn made_up_scan() -> Scan {
+    let none: Vec<Node> = []
+    let kids = [
+        made_up_folder("Videos", 212.0, [made_up_folder("Raw footage", 140.0, [made_up_folder("July", 90.0, none), made_up_folder("August", 50.0, none)]), made_up_folder("Exports", 72.0, none)])
+        made_up_folder("Games", 164.0, [made_up_folder("Big Adventure", 98.0, none), made_up_folder("Racer", 66.0, none)])
+        made_up_folder("Pictures", 61.0, [made_up_folder("2025", 40.0, none), made_up_folder("2024", 21.0, none)])
+        made_up_folder("Music", 31.0, none), made_up_folder(".cache", 22.0, [made_up_folder("builds", 14.0, none)]), made_up_folder("Documents", 9.0, none)
+        Node { name: "disk-image.iso", size: 6200000000, files: 1 }
+    ]
+    let size = 0u64
+    for k in kids { size += k.size }
+    Scan { root: "/home/sam", tree: Node { name: "sam", size, files: 381220, dir: true, children: kids.to_vec() }, largest: [BigFile { path: "/home/sam/disk-image.iso", size: 6200000000 }], denied: 3, seconds: 4.2, when: T0 }
+}
+
+fn made_up_device(n: str, v: str, c: str, d: str) -> Device { Device { address: "0000:03:00.0", name: n.clone(), vendor: v.clone(), class: c.clone(), driver: d.clone() } }
+
+fn told<T>(move v: T) -> Loaded<T> { Loaded { value: .Some(.Ok(move v)), at: 1, busy: false } }
+
+/// A window with `settings` that has watched the made-up computer for two minutes.
+fn sample_state(settings: Settings, page: Page) -> State {
+    let a = State.open_with(Vars {}, settings.clone(), false)
+    let past: Vec<Snapshot> = []
+    for i in 0u64..130 { past.push(made_up(i)) }
+    a.measured(made_up(129), past)
+    a.clock = T0 + 129.0
+    a.me = 1000
+    fill_in(mut a)
+    a.update(.Open(page))
+    a
+}
+
+fn dark_settings() -> Settings { Settings { tint: .Dark, language: "en" } }
+
+
+fn fill_in(mut a: State) {
+    a.facts = told(made_up_facts())
+    a.history.since = T0 - 6.0e5
+    for (n, k) in [("firefox", 9.0f64), ("blender", 22.0), ("obs", 5.0), ("syncthing", 2.0)] {
+        let _ = a.history.apps.put(n.clone(), Usage { cpu_s: k * 811.0, read: k * 9.1e8, write: k * 3.3e8, net: k * 2.2e8 })
+    }
+    a.services = told<Vec<Service>>([
+        Service { name: "bluetooth.service", description: "Bluetooth service", state: "active", detail: "running", startup: "enabled" }
+        Service { name: "cups.service", description: "Printing", state: "active", detail: "running", startup: "enabled" }
+        Service { name: "backup.service", description: "Nightly backup", state: "failed", detail: "failed", startup: "enabled" }
+        Service { name: "pipewire.service", description: "Sound", state: "active", detail: "running", startup: "enabled", user: true }
+        Service { name: "sshd.service", description: "Remote login", state: "inactive", detail: "dead", startup: "disabled" }
+    ])
+    let up = [("syncthing", true, false), ("nextcloud", true, false), ("steam", false, false), ("gnome-keyring", true, true)]
+    let starts: Vec<StartupApp> = []
+    for (n, on, other) in up { starts.push(StartupApp { id: "$n.desktop", name: n.clone(), comment: "", exec: "/usr/bin/$n", icon: "", enabled: on, other_desktop: other, path: "", system: n.len % 2 == 0 }) }
+    a.startup = told(starts)
+    a.sessions = told<Vec<Session>>([
+        Session { id: "1", user: "sam", uid: 1000, seat: "seat0", tty: "tty1", class: "user", kind: "wayland", since: "09:14", current: true }
+        Session { id: "7", user: "alex", uid: 1000, tty: "tty1", class: "user", remote: "192.0.2.44", kind: "ssh", since: "09:14" }
+    ])
+    let cons: Vec<Connection> = []
+    for (p, port, ip, rip, rport, exposure) in [
+        ("syncthing", 22000u64, "0.0.0.0", "0.0.0.0", 0u64, Exposure.Network), ("", 22, "0.0.0.0", "0.0.0.0", 0, .Network), ("node", 5173, "127.0.0.1", "0.0.0.0", 0, .Local)
+        ("", 631, "127.0.0.1", "0.0.0.0", 0, .Local), ("obs", 4455, "192.0.2.20", "0.0.0.0", 0, .Lan), ("firefox", 51234, "192.0.2.20", "198.51.100.7", 443, .None)
+    ] {
+        cons.push(Connection { proto: "TCP", local: ip.clone(), local_port: port, remote: rip.clone(), remote_port: rport, state: if rport == 0 { "Listening" } else { "Established" }, uid: 0, pid: if p.is_empty() { .None } else { .Some(1400) }, process: p.clone(), exposure })
+    }
+    a.connections = told(cons)
+    let apps: Vec<App> = []
+    for (n, d, mb, source) in [("Blender", "3D creation suite", 1130u64, Source.Pacman), ("Firefox", "Web browser", 265, .Pacman), ("OBS Studio", "Recording and live streaming", 410, .Flatpak), ("GIMP", "Image editor", 188, .Flatpak), ("mpv", "Media player", 9, .Pacman)] {
+        apps.push(App { id: n.lower(), name: n.clone(), version: "4.2.1", description: d.clone(), size: .Some(mb * MB), source, desktop: true, required_by: if n == "mpv" { ["celluloid"] } else { [] } })
+    }
+    a.apps = told(apps)
+    a.drivers = told(Drivers {
+        devices: [made_up_device("Navi 32 [Radeon RX 7800 XT]", "AMD", "Display", "amdgpu"), made_up_device("Wi-Fi 6E AX210", "Intel", "Network", "iwlwifi"), made_up_device("Fingerprint reader", "Example", "Input", ""), made_up_device("Host bridge", "AMD", "Bridge", "")]
+        modules: [Module { name: "amdgpu", size: 14 * MB, users: 22, used_by: "", taint: "" }]
+    })
+    a.results = [made_up_report(1.08, T0), made_up_report(1.0, T0 - 9.0e5)]
+    a.scan = .Some(made_up_scan())
+}

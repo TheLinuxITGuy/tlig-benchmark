@@ -1,0 +1,88 @@
+/// The screensaver: a tunnel of rings and drifting sparks. Processor load sets the speed, each
+/// ring segment is one core, and temperature warms the colors.
+namespace tlig
+
+pub struct Saver { phase: f32 = 0.0, load: f32 = 0.0, cores: Vec<f32> = [] }
+
+/// Repeatable "random" number for a star, from 0 to 1.
+@overflow(wrap)
+fn chance(i: u32, k: u32) -> f32 {
+    let x = (i * 0x9E3779B1) ^ (k * 0x85EBCA77)
+    x = x ^ (x >> 15)
+    x = x * 0x2C1B3C6D
+    x = x ^ (x >> 12)
+    (x & 0xffff).to_f32() / 65535.0
+}
+
+fn wrap01(x: f32) -> f32 { x - std.f32.floor(x) }
+
+pub fn Saver.step(mut s: Saver, now: Snapshot, dt: f32) {
+    let ease = 1.0 - std.f32.exp(-dt * 2.0)
+    s.load += ((now.cpu.usage ?? 0.0) / 100.0 - s.load) * ease
+    let n = now.cpu.cores.len()
+    if s.cores.len() != n { s.cores = std.Vec.from_fn(n) { _i => 0.0f32 } }
+    for i in 0..n { s.cores[i] += (now.cpu.cores[i].usage / 100.0 - s.cores[i]) * ease }
+    s.phase += dt * (0.05 + s.load * 0.55)
+}
+
+fn whole_pct(x: Option<f32>) -> str { if x is .Some(y) { "${fixed(y.to_f64(), 0)}%" } else { "—" } }
+
+const TURN: f32 = 6.2831855
+
+pub fn saver_page(mut v: ui.View<Msg>, a: State, s: Saver) {
+    let size = v.vp()
+    let (w, h) = (size.w, size.h)
+    let now = a.latest
+    let t = s.phase
+    // The center drifts, so nothing stays in one place long enough to burn in.
+    let (ox, oy) = (w / 2.0 + std.f32.sin(t * 0.7) * w * 0.06, h / 2.0 + std.f32.cos(t * 0.9) * h * 0.05)
+    let far = std.f32.sqrt(w * w + h * h) * 0.62
+    let heat = std.f32.clamp(((now.hotspot() ?? 40.0) - 40.0) / 50.0, 0.0, 1.0)
+    // Blue when cool, through violet, to orange when hot.
+    let base = hsv(wrap01(0.56 + heat * 0.5), 0.72, 1.0)
+    let white = rgb(0xffffff)
+    let black = v.style(ui.Style { bg: .Some(rgb(0)), clip_children: true })
+    v.stack("saver", ui.Box { w: px(w), h: px(h), style: black }) { mut v =>
+        v.canvas_static("stars", size) { mut g =>
+            for i in 0u32..220 {
+                let z = wrap01(chance(i, 1) + t * (0.4 + chance(i, 2) * 0.6))
+                let angle = chance(i, 3) * TURN + t * 0.1
+                let d = z * z * far
+                let tail = std.f32.max(d - (2.0 + s.load * 60.0) * z, 0.0)
+                let (x, y) = (std.f32.cos(angle), std.f32.sin(angle))
+                let c = mix(rgb(0), mix(base, white, 0.4), std.f32.min(z * 1.3, 1.0))
+                g.line(ui.canvas.Pt.new(ox + x * tail, oy + y * tail), ui.canvas.Pt.new(ox + x * d, oy + y * d), ui.canvas.StrokeStyle { width: 0.6 + z * 1.8, ink: c })
+            }
+        }
+        let n = std.num.max(s.cores.len(), 1)
+        for k in 0u64..9 {
+            let z = wrap01((k.to_f32() + wrap01(t) * 2.0) / 9.0)
+            let r = z * z * far * 0.9 + 6.0
+            let fade = std.f32.min(z * 3.0, 1.0) * std.f32.pow(1.0 - z, 0.4)
+            let turn = t * 0.25 + k.to_f32() * 0.35
+            // A canvas takes so many arcs, and there may be hundreds of processors.
+            let from = 0u64
+            while from < s.cores.len() {
+                let to = std.num.min(from + 100, s.cores.len())
+                v.canvas_static("ring-$k-$from", size) { mut g =>
+                    for i in from..to {
+                        let c = s.cores[i]
+                        let (a0, a1) = (i.to_f32() / n.to_f32() * TURN + turn, (i.to_f32() + 0.82) / n.to_f32() * TURN + turn)
+                        let color = if c > 0.75 { mix(base, a.palette.bad, (c - 0.75) * 4.0) } else { base }
+                        let thick = 1.0 + z * 10.0 * (0.25 + c)
+                        let o = ui.canvas.Pt.new(ox, oy)
+                        g.arc(o, r, a0, a1, ui.canvas.StrokeStyle { width: thick * 2.6, ink: color.with_alpha(0.07 * fade * (0.5 + c)) })
+                        g.arc(o, r, a0, a1, ui.canvas.StrokeStyle { width: thick, ink: mix(rgb(0), color, std.f32.min(fade * (0.4 + 0.9 * c), 1.0)) })
+                    }
+                }
+                from = to
+            }
+        }
+        let line = "CPU ${whole_pct(now.cpu.usage)}     MEM ${whole_pct(now.mem.pct())}     GPU ${whole_pct(now.gpu_busy())}     ${if now.hotspot() is .Some(c) { temp_text(c, a.settings.fahrenheit) } else { "—" }}"
+        let y = h - 54.0 + std.f32.sin(t * 0.3) * 14.0
+        let x = w / 2.0 + std.f32.cos(t * 0.21) * w * 0.2
+        v.stack("numbers", ui.Box { w: px(w), h: px(h) }) { mut v =>
+            draw_text(mut v, line, ui.Rect { x: x - 320.0, y: y - 15.0, w: 640.0, h: 30.0 }, 20.0, mix(rgb(0), mix(base, white, 0.5), 0.7), HEADING, .Center)
+        }
+    }
+}

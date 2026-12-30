@@ -1,0 +1,154 @@
+/// Graphics cards and neural processors. AMD and Intel come from `/sys`, NVIDIA from its own
+/// library.
+namespace tlig
+
+struct Card {
+    dev: str,
+    name: str,
+    driver: str,
+    /// Counters of idle milliseconds, where the driver has them.
+    idle: Vec<str> = [],
+    last_idle: Option<Vec<u64>> = .None,
+    hwmon: Option<str> = .None,
+}
+
+struct NpuDevice { name: str, path: str, last: Option<u64> = .None }
+
+pub struct GpuSampler { cards: Vec<Card> = [], nvidia: bool = false, npus: Vec<NpuDevice> = [] }
+
+/// The name of a PCI device in the system's `pci.ids`.
+pub fn pci_name(ids: str, vendor: str, device: str) -> Option<str> {
+    let v = after(vendor, "0x") ?? vendor.clone()
+    let d = after(device, "0x") ?? device.clone()
+    let inside = false
+    for l in ids.lines_views() {
+        if l.starts_with(v) { inside = true; continue }
+        if !inside { continue }
+        if !l.starts_with("\t") && !l.starts_with("#") { return .None }
+        if l.starts_with("\t$d") { return .Some(l[1 + d.len..l.len].trim()) }
+    }
+    .None
+}
+
+pub fn pci_ids() -> str needs { std.sys.Fs } {
+    for p in ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"] {
+        if read(p) is .Some(s) { return s }
+    }
+    ""
+}
+
+/// `Rembrandt [Radeon 680M]` becomes `Radeon 680M`.
+pub fn marketing(name: str) -> str {
+    let .Some((_, rest)) = cut(name, "[") else { return name.clone() }
+    let .Some((inner, _)) = cut_last(rest, "]") else { return name.clone() }
+    inner
+}
+
+pub fn GpuSampler.open() -> GpuSampler needs { std.sys.Fs } {
+    let s = GpuSampler { nvidia: exists("/proc/driver/nvidia/version") }
+    let ids = pci_ids()
+    for n in names_in("/sys/class/drm") {
+        if parse_number(after(n, "card") ?? "") is .None { continue }
+        let card = "/sys/class/drm/$n"
+        let dev = "$card/device"
+        let driver = link_name("$dev/driver") ?? ""
+        // NVIDIA's own driver is read through its library.
+        if driver == "nvidia" || driver.is_empty() || driver == "simple-framebuffer" { continue }
+        let vendor = line_of("$dev/vendor") ?? ""
+        let brand = match vendor { "0x1002" => "AMD", "0x8086" => "Intel", "0x10de" => "NVIDIA", _ => "" }
+        let name = "$driver graphics"
+        if line_of("$dev/device") is .Some(d) { if pci_name(ids, vendor, d) is .Some(n) { name = marketing(n) } }
+        if !brand.is_empty() && !name.starts_with(brand) { name = "$brand $name" }
+        let idle = names_in("$card/gt").map { g => "$card/gt/$g/rc6_residency_ms" }.filter { p => exists(p) }
+        if idle.is_empty() {
+            for p in ["$card/power/rc6_residency_ms", "$dev/tile0/gt0/gtidle/idle_residency_ms"] { if exists(p) { idle.push(p.clone()) } }
+        }
+        let hwmon: Option<str> = .None
+        let sensors = names_in("$dev/hwmon")
+        if !sensors.is_empty() { hwmon = .Some("$dev/hwmon/${sensors[0]}") }
+        s.cards.push(Card { dev: if exists("$dev/gpu_busy_percent") { dev.clone() } else { card.clone() }, name, driver, idle, hwmon })
+    }
+    for n in names_in("/sys/class/accel") {
+        let dev = "/sys/class/accel/$n/device"
+        let name = "Neural processor"
+        if line_of("$dev/vendor") is .Some(v) { if line_of("$dev/device") is .Some(d) {
+            if pci_name(ids, v, d) is .Some(n) { name = marketing(n) }
+        } }
+        s.npus.push(NpuDevice { name, path: "$dev/npu_busy_time_us" })
+    }
+    s
+}
+
+pub fn GpuSampler.sample(mut s: GpuSampler, dt: Option<f32>) -> Vec<Gpu> needs { std.sys.Fs, Kernel } {
+    let out: Vec<Gpu> = []
+    for c in mut s.cards { out.push(c.sample(dt)) }
+    if s.nvidia { out.append_move(Kernel.nvidia()) }
+    out
+}
+
+pub fn GpuSampler.sample_npus(mut s: GpuSampler, dt: Option<f32>) -> Vec<Npu> needs { std.sys.Fs } {
+    let out: Vec<Npu> = []
+    for n in mut s.npus {
+        let cur = number_in(n.path)
+        let busy: Reading<f32> = .Unsupported
+        if cur is .Some(c) {
+            busy = .Pending
+            if n.last is .Some(l) { if dt is .Some(t) { busy = .Ok(limit(gain(l, c).to_f32() / (t * 10000.0), 0.0, 100.0)) } }
+        }
+        n.last = cur
+        out.push(Npu { name: n.name.clone(), busy })
+    }
+    out
+}
+
+/// The active line of a `pp_dpm` file, such as `1: 1600Mhz *`.
+pub fn active_mhz(text: str) -> Option<f32> {
+    for l in text.lines() {
+        if !l.trim_end().ends_with("*") { continue }
+        let .Some((_, v)) = cut(std.text.lower(l), ":") else { return .None }
+        return parse_real(v.split("mhz")[0].trim())
+    }
+    .None
+}
+
+fn scaled(v: Option<f32>, by: f32) -> Option<f32> { if v is .Some(x) { .Some(x / by) } else { .None } }
+
+fn Card.sample(mut c: Card, dt: Option<f32>) -> Gpu needs { std.sys.Fs } {
+    let d = c.dev.clone()
+    let busy: Reading<f32> = Reading.from_opt(real_in("$d/gpu_busy_percent"))
+    if !c.idle.is_empty() && busy is .Unsupported {
+        let cur: Vec<u64> = []
+        for p in c.idle { if number_in(p) is .Some(n) { cur.push(n) } }
+        if !cur.is_empty() {
+            busy = .Pending
+            if c.last_idle is .Some(last) { if dt is .Some(t) { if last.len() == cur.len() {
+                // The least idle engine decides: that's the one limiting you.
+                let idle: f32 = 1.0
+                for i in 0..cur.len() { idle = std.num.min(idle, gain(last[i], cur[i]).to_f32() / (t * 1000.0)) }
+                busy = .Ok(limit((1.0 - idle) * 100.0, 0.0, 100.0))
+            } } }
+        }
+        c.last_idle = .Some(cur)
+    }
+    let g = Gpu {
+        name: c.name.clone(),
+        driver: c.driver.clone(),
+        busy,
+        vram_used: number_in("$d/mem_info_vram_used"),
+        vram_total: number_in("$d/mem_info_vram_total"),
+        shared_used: number_in("$d/mem_info_gtt_used"),
+        shared_total: number_in("$d/mem_info_gtt_total"),
+        mem_mhz: active_mhz(read("$d/pp_dpm_mclk") ?? ""),
+    }
+    if c.hwmon is .Some(h) {
+        g.mhz = scaled(real_in("$h/freq1_input"), 1000000.0)
+        g.watts = scaled(real_in("$h/power1_average"), 1000000.0)
+        if g.watts is .None { g.watts = scaled(real_in("$h/power1_input"), 1000000.0) }
+        g.temp = scaled(real_in("$h/temp1_input"), 1000.0)
+        g.fan_rpm = real_in("$h/fan1_input")
+    }
+    if g.mhz is .None { g.mhz = active_mhz(read("$d/pp_dpm_sclk") ?? "") }
+    if g.mhz is .None { g.mhz = real_in("$d/gt_act_freq_mhz") }
+    if g.mhz is .None { g.mhz = real_in("$d/device/tile0/gt0/freq0/act_freq") }
+    g
+}

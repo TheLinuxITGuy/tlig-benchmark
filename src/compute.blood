@@ -1,0 +1,185 @@
+/// The graphics card as a calculator, for the benchmark. The library is the one that also draws
+/// the window; its C interface takes structures, which are written here word by word.
+namespace tlig
+
+pub struct GpuDevice {
+    device: u64,
+    queue: u64,
+    name: str,
+    /// There is no driver for a graphics card, so the processor does the work.
+    software: bool,
+}
+
+pub shareable service Compute {
+    fn open() -> GpuDevice fails { Failure }
+    /// The shader, ready to run with the memory it uses.
+    fn prepare(g: GpuDevice, shader: str, loops: u32) -> (u64, u64) fails { Failure }
+    /// Runs the shader `times` times in groups, and waits until it is done.
+    fn work(g: GpuDevice, ready: (u64, u64), groups: u32, times: u32)
+    /// Two pieces of memory on the card.
+    fn memory(g: GpuDevice, bytes: u64) -> (u64, u64) fails { Failure }
+    /// Copies between them `times` times, and waits until it is done.
+    fn copy(g: GpuDevice, pieces: (u64, u64), bytes: u64, times: u32)
+}
+
+/// `WGPURequestDeviceCallbackInfo`
+@repr(C) @derive(Copy)
+struct Ask { next: u64, mode: u64, answer: u64, into: u64, unused: u64 }
+
+shareable extern service Wgpu {
+    fn malloc(n: std.ffi.CSize) -> u64 = "malloc"
+    fn free(p: u64) = "free"
+    fn memcpy(to: u64, @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn read(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+
+    fn create_instance(descriptor: u64) -> u64 = "wgpuCreateInstance"
+    fn adapters(instance: u64, @ptr options: [u64], @ptr mut into: [u64]) -> u64 = "wgpuInstanceEnumerateAdapters"
+    fn adapter_info(adapter: u64, @ptr mut info: [u64]) -> u32 = "wgpuAdapterGetInfo"
+    fn request_device(adapter: u64, descriptor: u64, move ask: Ask) -> u64 = "wgpuAdapterRequestDevice"
+    fn queue(device: u64) -> u64 = "wgpuDeviceGetQueue"
+    fn buffer(device: u64, @ptr descriptor: [u64]) -> u64 = "wgpuDeviceCreateBuffer"
+    fn shader(device: u64, @ptr descriptor: [u64]) -> u64 = "wgpuDeviceCreateShaderModule"
+    fn pipeline(device: u64, @ptr descriptor: [u64]) -> u64 = "wgpuDeviceCreateComputePipeline"
+    fn layout(pipeline: u64, group: u32) -> u64 = "wgpuComputePipelineGetBindGroupLayout"
+    fn bind_group(device: u64, @ptr descriptor: [u64]) -> u64 = "wgpuDeviceCreateBindGroup"
+    fn write_buffer(queue: u64, buffer: u64, at: u64, @ptr data: [u32], size: u64) = "wgpuQueueWriteBuffer"
+    fn encoder(device: u64, descriptor: u64) -> u64 = "wgpuDeviceCreateCommandEncoder"
+    fn begin_pass(encoder: u64, descriptor: u64) -> u64 = "wgpuCommandEncoderBeginComputePass"
+    fn set_pipeline(pass: u64, pipeline: u64) = "wgpuComputePassEncoderSetPipeline"
+    fn set_bind_group(pass: u64, group: u32, bind: u64, offsets: u64, list: u64) = "wgpuComputePassEncoderSetBindGroup"
+    fn dispatch(pass: u64, x: u32, y: u32, z: u32) = "wgpuComputePassEncoderDispatchWorkgroups"
+    fn end_pass(pass: u64) = "wgpuComputePassEncoderEnd"
+    fn release_pass(pass: u64) = "wgpuComputePassEncoderRelease"
+    fn copy_buffer(encoder: u64, from: u64, from_at: u64, to: u64, to_at: u64, bytes: u64) = "wgpuCommandEncoderCopyBufferToBuffer"
+    fn finish(encoder: u64, descriptor: u64) -> u64 = "wgpuCommandEncoderFinish"
+    fn release_encoder(encoder: u64) = "wgpuCommandEncoderRelease"
+    fn submit(queue: u64, count: u64, @ptr commands: [u64]) = "wgpuQueueSubmit"
+    fn release_commands(commands: u64) = "wgpuCommandBufferRelease"
+    fn poll(device: u64, wait: u32, submission: u64) -> u32 = "wgpuDevicePoll"
+
+    @c_symbol("tlig_device_ready")
+    fn device_ready() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64) -> ()>
+}
+
+/// Called by the library with the device it opened. The message, a pointer and a length, arrives
+/// as two values.
+@c_fn("tlig_device_ready")
+pub fn on_device_ready(_status: u32, device: u64, _message: u64, _length: u64, into: u64, _unused: u64) {
+    provide { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(into).write(device) }
+}
+
+/// A copy of `bytes` at a fixed address.
+fn place(bytes: [u8]) -> u64 needs { Wgpu } {
+    let size = std.ffi.CSize.from_u64(bytes.len)
+    Wgpu.memcpy(Wgpu.malloc(size), bytes, size)
+}
+
+fn place_words(words: Vec<u64>) -> u64 needs { Wgpu } {
+    let b: Vec<u8> = []
+    for w in words { b.push_u64_le(w) }
+    place(b)
+}
+
+/// Copies `n` bytes from an address the library gave.
+fn fetch(at: u64, n: u64) -> Vec<u8> needs { Wgpu } {
+    let out = std.Vec.zeroed_u8(n)
+    if n > 0 { let _ = Wgpu.read(mut out, at, std.ffi.CSize.from_u64(n)) }
+    out
+}
+
+const COPY_SOURCE: u64 = 0x4
+const COPY_TARGET: u64 = 0x8
+const UNIFORM: u64 = 0x40
+const STORAGE: u64 = 0x80
+
+fn new_buffer(device: u64, bytes: u64, usage: u64) -> u64 needs { Wgpu } fails { Failure } {
+    // next, label (pointer, length), usage, size, mapped
+    let b = Wgpu.buffer(device, [0, 0, 0, usage, bytes, 0])
+    if b == 0 { fail Failure { message: "The GPU doesn't have enough free memory." } }
+    b
+}
+
+fn submit(g: GpuDevice, encoder: u64) needs { Wgpu } {
+    let commands = Wgpu.finish(encoder, 0)
+    Wgpu.submit(g.queue, 1, [commands])
+    Wgpu.release_commands(commands)
+    Wgpu.release_encoder(encoder)
+    let _ = Wgpu.poll(g.device, 1, 0)
+}
+
+pub layer Compute.Live: Compute needs { Wgpu } {
+    fn open() -> GpuDevice fails { Failure } {
+        let none = Failure { message: "No Vulkan graphics driver was found." }
+        let instance = Wgpu.create_instance(0)
+        if instance == 0 { fail none }
+        let list: Vec<u64> = std.Vec.filled(16, 0)
+        // next, backends: Vulkan only
+        let count = Wgpu.adapters(instance, [0, 1], mut list)
+        let best: u64 = 0
+        let rank: u64 = 0
+        let name = ""
+        for i in 0..std.num.min(count, 16) {
+            // next, vendor, architecture, device, description (pointer and length each), then the
+            // backend and the type, the ids and the subgroup sizes
+            let info: Vec<u64> = std.Vec.filled(12, 0)
+            let _ = Wgpu.adapter_info(list[i], mut info)
+            // A card of its own is worth more than one inside the processor.
+            let worth: u64 = match info[9] >> 32 { 1 => 4, 2 => 3, 4 => 2, _ => 1 }
+            if worth <= rank { continue }
+            rank = worth
+            best = list[i]
+            name = std.text.from_utf8_lossy(fetch(info[5], std.num.min(info[6], 200)).view_of())
+        }
+        if best == 0 { fail none }
+        let opened = place_words([0])
+        defer Wgpu.free(opened)
+        let _ = Wgpu.request_device(best, 0, Ask { next: 0, mode: 3, answer: Wgpu.device_ready().raw(), into: opened, unused: 0 })
+        let device = word(fetch(opened, 8).view_of(), 0, 8) ?? 0
+        if device == 0 { fail Failure { message: "Couldn't open the GPU." } }
+        GpuDevice { device, queue: Wgpu.queue(device), name, software: rank == 1 }
+    }
+
+    fn prepare(g: GpuDevice, shader: str, loops: u32) -> (u64, u64) fails { Failure } {
+        let text = place(shader)
+        defer Wgpu.free(text)
+        // WGPUShaderSourceWGSL: next, kind, code (pointer, length)
+        let source = place_words([0, 2, text, shader.len])
+        defer Wgpu.free(source)
+        let module = Wgpu.shader(g.device, [source, 0, 0])
+        // next, label, layout, then WGPUComputeState: next, module, entry point, constants. No
+        // name for the entry point: the only one there is.
+        let pipe = if module == 0 { 0u64 } else { Wgpu.pipeline(g.device, [0, 0, 0, 0, 0, module, 0, std.u64.MAX, 0, 0]) }
+        if pipe == 0 { fail Failure { message: "The GPU refused the test program." } }
+        let out = new_buffer(g.device, 1 << 20, STORAGE)?
+        let params = new_buffer(g.device, 16, UNIFORM | COPY_TARGET)?
+        Wgpu.write_buffer(g.queue, params, 0, [loops, 0, 0, 0], 16)
+        // Two entries of: next, binding, buffer, offset, size, sampler, texture
+        let entries = place_words([0, 0, out, 0, 1 << 20, 0, 0, 0, 1, params, 0, 16, 0, 0])
+        defer Wgpu.free(entries)
+        // next, label, layout, count, entries
+        (pipe, Wgpu.bind_group(g.device, [0, 0, 0, Wgpu.layout(pipe, 0), 2, entries]))
+    }
+
+    fn work(g: GpuDevice, ready: (u64, u64), groups: u32, times: u32) {
+        let e = Wgpu.encoder(g.device, 0)
+        let pass = Wgpu.begin_pass(e, 0)
+        Wgpu.set_pipeline(pass, ready.0)
+        Wgpu.set_bind_group(pass, 0, ready.1, 0, 0)
+        for _ in 0..times.to_u64() { Wgpu.dispatch(pass, groups, 1, 1) }
+        Wgpu.end_pass(pass)
+        Wgpu.release_pass(pass)
+        submit(g, e)
+    }
+
+    fn memory(g: GpuDevice, bytes: u64) -> (u64, u64) fails { Failure } {
+        (new_buffer(g.device, bytes, COPY_SOURCE | COPY_TARGET)?, new_buffer(g.device, bytes, COPY_SOURCE | COPY_TARGET)?)
+    }
+
+    fn copy(g: GpuDevice, pieces: (u64, u64), bytes: u64, times: u32) {
+        let e = Wgpu.encoder(g.device, 0)
+        for i in 0..times.to_u64() {
+            if i % 2 == 0 { Wgpu.copy_buffer(e, pieces.0, 0, pieces.1, 0, bytes) } else { Wgpu.copy_buffer(e, pieces.1, 0, pieces.0, 0, bytes) }
+        }
+        submit(g, e)
+    }
+}

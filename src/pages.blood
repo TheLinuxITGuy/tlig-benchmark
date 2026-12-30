@@ -1,0 +1,37 @@
+/// Which page is drawn.
+namespace tlig
+
+fn page(mut v: ui.View<Msg>, a: State, r: Room) {
+    match a.page {
+        .Summary => summary_page(mut v, a, r)
+        .Performance => performance_page(mut v, a, r)
+        .Power => power_page(mut v, a, r)
+        .Recorder => recorder_page(mut v, a, r)
+        .Processes => processes_page(mut v, a, r)
+        .AppHistory => history_page(mut v, a, r)
+        .SystemInfo => system_page(mut v, a, r)
+        .Startup => startup_page(mut v, a, r)
+        .Users => users_page(mut v, a, r)
+        .Services => services_page(mut v, a, r)
+        .Connections => connections_page(mut v, a, r)
+        .Apps => apps_page(mut v, a, r)
+        .Drivers => drivers_page(mut v, a, r)
+        .DiskSpace => disk_page(mut v, a, r)
+        .Benchmarks => benchmarks_page(mut v, a, r)
+        .Settings => settings_page(mut v, a, r)
+        .Phone => phone_page(mut v, a, r)
+    }
+}
+
+/// What can be done with one row of a list.
+fn State.row_menu(a: State, list: str, id: str) -> Vec<MenuItem> {
+    match list {
+        "processes" => a.process_menu(id)
+        "startup" => a.startup_menu(id)
+        "services" => a.service_menu(id)
+        "connections" => a.connection_menu(id)
+        "apps" => a.app_menu(id)
+        "files" => file_menu(a, id)
+        _ => []
+    }
+}

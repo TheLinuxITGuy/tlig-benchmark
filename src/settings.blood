@@ -1,0 +1,157 @@
+/// Preferences, saved as JSON in `~/.config/tlig-benchmark/settings.json`.
+namespace tlig
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Tint {
+    /// The colors of the current Omarchy theme, or Dark on other desktops.
+    System,
+    Light,
+    Dark,
+    Green,
+    Amber,
+    Blue,
+    Red,
+    Purple,
+    Mono,
+}
+
+pub const TINTS: [(Tint, str); 9] = [
+    (.System, "Match system"), (.Light, "Light"), (.Dark, "Dark"), (.Green, "Green"), (.Amber, "Amber"),
+    (.Blue, "Blue"), (.Red, "Red"), (.Purple, "Purple"), (.Mono, "Mono"),
+]
+
+@derive(std.Json)
+pub struct Settings {
+    language: str = "",
+    tint: Tint = .System,
+    /// 0 (gray) to 10 (vivid).
+    saturation: u8 = 7,
+    fahrenheit: bool = false,
+    bits: bool = false,
+    /// 100 to 200.
+    text_size: u16 = 100,
+    interval_ms: u64 = 1000,
+    frame_rate: u16 = 30,
+    history_s: u32 = 120,
+    high_contrast: bool = false,
+    glow: bool = true,
+    row_highlights: bool = true,
+    include_self: bool = true,
+    kernel_threads: bool = false,
+    close_to_tray: bool = false,
+    check_updates: bool = false,
+    remote: bool = false,
+    remote_port: u16 = 8686,
+    skin: str = "default",
+    popout_on_top: bool = true,
+    /// Where the popout is on Wayland, where windows can't choose their place themselves.
+    popout_corner: str = "top-right",
+    page: str = "Summary",
+    device: str = "cpu",
+    sidebar: bool = true,
+    cpu_view: str = "Logical processors",
+    process_view: str = "Apps",
+    /// Table to its column and whether it goes up.
+    sort: Map<str, Pair<str, bool>> = Map.new(),
+    /// Table to its hidden columns.
+    hidden: Map<str, Vec<str>> = Map.new(),
+}
+
+/// Sets `into` to what the file says, unless that is missing or not valid.
+fn take<T: std.Json>(doc: std.json.Doc, key: str, mut into: T) {
+    let .Some(node) = doc.root().get(key) else { return }
+    let r = try std.json.decode_bytes<T>(node.raw_bytes())
+    if move r is .Ok(v) { into = v }
+}
+
+/// The settings in a file. One bad value falls back to its default instead of losing them all.
+pub fn Settings.parse(text: str) -> Option<Settings> {
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    if !doc.root().is_object() { return .None }
+    let s = Settings {}
+    take(doc, "language", mut s.language)
+    take(doc, "tint", mut s.tint)
+    take(doc, "saturation", mut s.saturation)
+    take(doc, "fahrenheit", mut s.fahrenheit)
+    take(doc, "bits", mut s.bits)
+    take(doc, "text_size", mut s.text_size)
+    take(doc, "interval_ms", mut s.interval_ms)
+    take(doc, "frame_rate", mut s.frame_rate)
+    take(doc, "history_s", mut s.history_s)
+    take(doc, "high_contrast", mut s.high_contrast)
+    take(doc, "glow", mut s.glow)
+    take(doc, "row_highlights", mut s.row_highlights)
+    take(doc, "include_self", mut s.include_self)
+    take(doc, "kernel_threads", mut s.kernel_threads)
+    take(doc, "close_to_tray", mut s.close_to_tray)
+    take(doc, "check_updates", mut s.check_updates)
+    take(doc, "remote", mut s.remote)
+    take(doc, "remote_port", mut s.remote_port)
+    take(doc, "skin", mut s.skin)
+    take(doc, "popout_on_top", mut s.popout_on_top)
+    take(doc, "page", mut s.page)
+    take(doc, "device", mut s.device)
+    take(doc, "sidebar", mut s.sidebar)
+    take(doc, "cpu_view", mut s.cpu_view)
+    take(doc, "process_view", mut s.process_view)
+    take(doc, "sort", mut s.sort)
+    take(doc, "hidden", mut s.hidden)
+    s.saturation = std.num.min(s.saturation, 10)
+    s.text_size = std.num.min(std.num.max(s.text_size, 100), 200)
+    s.interval_ms = std.num.min(std.num.max(s.interval_ms, 250), 10000)
+    s.frame_rate = std.num.min(std.num.max(s.frame_rate, 1), 240)
+    s.history_s = std.num.min(std.num.max(s.history_s, 30), 3600)
+    s.remote_port = std.num.max(s.remote_port, 1024)
+    .Some(s)
+}
+
+fn settings_path(vars: Vars) -> str { join(vars.config(), "settings.json") }
+
+pub fn Settings.load(vars: Vars) -> Settings needs { std.sys.Fs } {
+    let .Some(text) = read(settings_path(vars)) else { return Settings {} }
+    Settings.parse(text) ?? Settings {}
+}
+
+pub fn Settings.save(s: Settings, vars: Vars) needs { std.sys.Fs } fails { Failure } {
+    try { write_atomic(settings_path(vars), pretty(std.json.encode(s)))? } catch {
+        e => fail Failure.io("Couldn't save settings", e)
+    }
+}
+
+/// JSON with one value on a line, for people who open the file.
+pub fn pretty(json: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let b: [u8] = json
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        // Text is copied whole, because it can hold more than ASCII.
+        if c == '"' {
+            let end = i + 1
+            while end < b.len && b[end] != '"' { end += if b[end] == '\\' { 2 } else { 1 } }
+            end = std.num.min(end + 1, b.len)
+            out.push(json[i..end])
+            i = end
+            continue
+        }
+        let empty = i + 1 < b.len && (b[i + 1] == '}' || b[i + 1] == ']')
+        match c {
+            ':' => out.push(": ")
+            ',' => { out.push(",\n"); out.push("  ".repeat(depth)) }
+            '{' | '[' => {
+                out.push(json[i..i + 1])
+                depth += 1
+                if !empty { out.push("\n"); out.push("  ".repeat(depth)) }
+            }
+            '}' | ']' => {
+                depth -= 1
+                if i > 0 && b[i - 1] != '{' && b[i - 1] != '[' { out.push("\n"); out.push("  ".repeat(depth)) }
+                out.push(json[i..i + 1])
+            }
+            _ => out.push(json[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}

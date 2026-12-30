@@ -1,0 +1,89 @@
+/// Turning numbers into text.
+namespace tlig
+
+fn fixed(v: f64, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(v, digits) }
+
+pub fn bytes_text(b: u64) -> str {
+    let units: [str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"]
+    let v = b.to_f64()
+    let i: u64 = 0
+    while v >= 1000.0 && i < 5 {
+        v = v / 1024.0
+        i += 1
+    }
+    "${fixed(v, if i < 2 { 0 } else if i == 2 { 1 } else { 2 })} ${units[i]}"
+}
+
+pub fn rate_text(bps: f32, bits: bool) -> str {
+    let v = (if bps > 0.0 { bps } else { 0.0 }).to_f64()
+    if !bits { return "${bytes_text(v.to_u64())}/s" }
+    v = v * 8.0
+    if v < 1000.0 { "${fixed(v, 0)} bit/s" }
+    else if v < 1000000.0 { "${fixed(v / 1000.0, 0)} kbit/s" }
+    else if v < 1000000000.0 { "${fixed(v / 1000000.0, 1)} Mbit/s" }
+    else { "${fixed(v / 1000000000.0, 2)} Gbit/s" }
+}
+
+pub fn pct_text(v: f32) -> str { "${fixed(v.to_f64(), 1)}%" }
+
+pub fn temp_text(c: f32, fahrenheit: bool) -> str {
+    if fahrenheit { "${fixed(c.to_f64() * 1.8 + 32.0, 1)} °F" } else { "${fixed(c.to_f64(), 1)} °C" }
+}
+
+pub fn mhz_text(v: f32) -> str {
+    if v >= 1000.0 { "${fixed(v.to_f64() / 1000.0, 2)} GHz" } else { "${fixed(v.to_f64(), 0)} MHz" }
+}
+
+pub fn watts_text(v: f32) -> str { "${fixed(v.to_f64(), if v >= 100.0 { 0 } else { 1 })} W" }
+
+/// `n` with zeros in front, `width` digits long.
+pub fn zeros(n: u64, width: u64) -> str {
+    let s = "$n"
+    if s.len < width { "${"0".repeat(width - s.len)}$s" } else { s }
+}
+
+fn whole(s: f64) -> u64 { if s > 0.0 { s.to_u64() } else { 0 } }
+
+/// 93784 becomes `1:02:03:04`.
+pub fn uptime_text(seconds: f64) -> str {
+    let s = whole(seconds)
+    let rest = "${zeros(s / 60 % 60, 2)}:${zeros(s % 60, 2)}"
+    if s >= 86400 { "${s / 86400}:${zeros(s / 3600 % 24, 2)}:$rest" } else { "${s / 3600}:$rest" }
+}
+
+/// The recorder's time code: `00:00:00.00`.
+pub fn timecode(seconds: f64) -> str {
+    let c = whole(seconds * 100.0)
+    "${zeros(c / 360000, 2)}:${zeros(c / 6000 % 60, 2)}:${zeros(c / 100 % 60, 2)}.${zeros(c % 100, 2)}"
+}
+
+/// 1234567 becomes `1,234,567`.
+pub fn thousands(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len {
+        if i > 0 && (s.len - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+/// Seconds since 1970 as a local date and time, such as `2026-12-23 14:05:09`. `zone` is how many
+/// seconds the local time is ahead.
+pub fn datetime(t: f64, zone: i64) -> str {
+    let secs = t.to_i64() + zone
+    let rest = secs % 86400
+    let days = secs / 86400
+    if rest < 0 { rest += 86400; days -= 1 }
+    let d = std.time.civil_from_days(days)
+    let r = rest.to_u64()
+    "${std.time.format_date(d)} ${zeros(r / 3600, 2)}:${zeros(r / 60 % 60, 2)}:${zeros(r % 60, 2)}"
+}
+
+/// How many seconds the local time is ahead at `t`.
+pub fn zone_at(t: f64) -> i64 needs { std.sys.Clock } {
+    try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: (t * 1000000000.0).to_i64() })? } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Seconds since 1970.
+pub fn now() -> f64 needs { std.sys.Clock } { std.time.wall_ns().to_f64() / 1000000000.0 }

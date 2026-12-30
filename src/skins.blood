@@ -1,0 +1,299 @@
+/// Popout skins: a JSON file and a few pictures. A skin can change how the popout looks and
+/// nothing else. docs/skins.md is the reference.
+namespace tlig
+
+const MAX_MANIFEST: u64 = 262144
+const MAX_IMAGE: u64 = 8388608
+const MAX_ENTRIES: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub struct Rgba { r: u8, g: u8, b: u8, a: u8 }
+
+/// #RGB, #RGBA, #RRGGBB, #RRGGBBAA, "clear" or "none".
+pub fn Rgba.parse(s: str) -> Option<Rgba> {
+    if s == "clear" || s == "none" { return .Some(Rgba { r: 0, g: 0, b: 0, a: 0 }) }
+    let .Some(h) = after(s, "#") else { return .None }
+    let n: Vec<u8> = []
+    for i in 0..h.len() {
+        let c = h.byte(i)
+        n.push(if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return .None })
+    }
+    let v: [u8; 4] = [255, 255, 255, 255]
+    if n.len() == 3 || n.len() == 4 { for i in 0..n.len() { v[i] = n[i] * 17 } }
+    else if n.len() == 6 || n.len() == 8 { for i in 0..n.len() / 2 { v[i] = n[i * 2] * 16 + n[i * 2 + 1] } }
+    else { return .None }
+    .Some(Rgba { r: v[0], g: v[1], b: v[2], a: v[3] })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Channel { Cpu, Memory, Gpu, Thermal, Disk, Network, Power }
+
+const CHANNELS: [(Channel, str, str); 7] = [
+    (.Cpu, "cpu", "CPU"), (.Memory, "memory", "MEM"), (.Gpu, "gpu", "GPU"), (.Thermal, "thermal", "TEMP"),
+    (.Disk, "disk", "DISK"), (.Network, "network", "NET"), (.Power, "power", "PWR"),
+]
+
+pub fn Channel.short(c: Channel) -> str {
+    for (k, _, label) in CHANNELS { if k == c { return label.clone() } }
+    ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum MeterStyle { Bars, Gauge, Graph, Vertical, Rows }
+
+@derive(Copy, Eq, Show)
+pub enum ImageFit { Fill, Fit, Stretch, Tile }
+
+pub struct SkinMetrics { corner_radius: f32 = 12.0, tile_corner_radius: f32 = 7.0, border_width: f32 = 1.0, padding: f32 = 10.0, header_gap: f32 = 8.0, section_spacing: f32 = 8.0 }
+pub struct SkinHeader { visible: bool = true, title: Option<str> = .None, show_controls: bool = true }
+pub struct Surfaces { window: Option<Rgba> = .None, tile: Option<Rgba> = .None, border: Option<Rgba> = .None, image: Option<str> = .None, image_fit: ImageFit = .Fill }
+pub struct Ink {
+    primary: Option<Rgba> = .None, secondary: Option<Rgba> = .None, cpu: Option<Rgba> = .None, memory: Option<Rgba> = .None, gpu: Option<Rgba> = .None,
+    thermal: Option<Rgba> = .None, disk: Option<Rgba> = .None, network: Option<Rgba> = .None, power: Option<Rgba> = .None,
+}
+pub struct Typography { size: f32 = 12.0, monospaced: bool = false, heading: bool = false }
+pub struct Meters {
+    style: MeterStyle = .Bars, segments: u64 = 14, columns: u64 = 2, unlit: f32 = 0.18, height: f32 = 34.0, shows_grid: bool = false,
+    start_angle: f32 = 135.0, sweep_angle: f32 = 270.0, major_ticks: u64 = 6, arc_width: f32 = 4.0, needle: bool = true,
+}
+pub struct Shown { processes: bool = true, footer: bool = true, process_count: u64 = 5 }
+
+@derive(Eq, Show)
+pub enum Shape {
+    Rectangle,
+    Circle,
+    Ellipse,
+    Capsule,
+    /// Regular polygon, or your own outline in 0..1 coordinates.
+    Polygon { sides: u64, points: Vec<(f32, f32)> },
+}
+
+pub struct Skin {
+    id: str,
+    name: str,
+    author: str = "",
+    description: str = "",
+    metrics: SkinMetrics = SkinMetrics {},
+    header: SkinHeader = SkinHeader {},
+    surfaces: Surfaces = Surfaces {},
+    ink: Ink = Ink {},
+    typography: Typography = Typography {},
+    meters: Meters = Meters {},
+    quadrants: Vec<Channel> = [],
+    show: Shown = Shown {},
+    glow: f32 = 6.0,
+    shape: Shape = .Rectangle,
+    folder: Option<str> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Reading the JSON: a missing key keeps the usual value, a wrong one refuses the skin
+// ---------------------------------------------------------------------------
+
+fn bad_skin(why: str) -> Failure { Failure { message: "is not a valid skin ($why)" } }
+
+fn part(v: std.json.Value, key: str) -> std.json.Value fails { Failure } {
+    let x = sub(v, key)
+    if !x.is_null() && !x.is_object() { fail bad_skin("$key isn't a group of settings") }
+    x
+}
+
+fn set_real(v: std.json.Value, key: str, mut into: f32, low: f32, high: f32) fails { Failure } {
+    let x = sub(v, key)
+    if !x.is_null() {
+        let .Some(n) = x.as_f64() else { fail bad_skin("$key isn't a number") }
+        into = n.to_f32()
+    }
+    into = if into.is_finite() { limit(into, low, high) } else { low }
+}
+
+fn set_count(v: std.json.Value, key: str, mut into: u64, low: u64, high: u64) fails { Failure } {
+    let x = sub(v, key)
+    if !x.is_null() {
+        let .Some(n) = x.as_u64() else { fail bad_skin("$key isn't a whole number") }
+        into = n
+    }
+    into = std.num.max(low, std.num.min(high, into))
+}
+
+fn set_flag(v: std.json.Value, key: str, mut into: bool) fails { Failure } {
+    let x = sub(v, key)
+    if x.is_null() { return }
+    let .Some(b) = x.as_bool() else { fail bad_skin("$key isn't true or false") }
+    into = b
+}
+
+fn text_of(v: std.json.Value, key: str) -> Option<str> fails { Failure } {
+    let x = sub(v, key)
+    if x.is_null() { return .None }
+    let .Some(s) = x.as_str() else { fail bad_skin("$key isn't text") }
+    .Some(s)
+}
+
+fn color_of(v: std.json.Value, key: str) -> Option<Rgba> fails { Failure } {
+    let .Some(s) = text_of(v, key)? else { return .None }
+    let .Some(c) = Rgba.parse(s) else { fail bad_skin("\"$s\" isn't a color") }
+    .Some(c)
+}
+
+/// The first `n` characters.
+pub fn first_letters(s: str, n: u64) -> str {
+    let out = ""
+    let k: u64 = 0
+    for c in s.chars() { if k == n { break }; out.push_char(c); k += 1 }
+    out
+}
+
+fn usual_quadrants() -> Vec<Channel> { [.Cpu, .Memory, .Gpu, .Thermal] }
+
+pub fn Skin.parse(json: str) -> Skin fails { Failure } {
+    let v = try { std.json.Value.parse(json)? } catch { e => fail bad_skin(std.json.Bad.format(e)) }
+    let .Some(format) = sub(v, "format").as_u64() else { fail bad_skin("it has no format") }
+    if format != 1 { fail Failure { message: "was written for another version (format $format)" } }
+    let id = text_of(v, "id")? ?? ""
+    let name = text_of(v, "name")? ?? ""
+    if id.is_empty() || first_letters(id, 64) != id || name.trim().is_empty() { fail bad_skin("it needs a name, and an id of up to 64 characters") }
+    let s = Skin { id, name: first_letters(name, 48), author: text_of(v, "author")? ?? "", description: text_of(v, "description")? ?? "" }
+
+    let m = part(v, "metrics")?
+    set_real(m, "cornerRadius", mut s.metrics.corner_radius, 0.0, 40.0)?
+    set_real(m, "tileCornerRadius", mut s.metrics.tile_corner_radius, 0.0, 24.0)?
+    set_real(m, "borderWidth", mut s.metrics.border_width, 0.0, 6.0)?
+    set_real(m, "padding", mut s.metrics.padding, 0.0, 80.0)?
+    set_real(m, "headerGap", mut s.metrics.header_gap, 0.0, 80.0)?
+    set_real(m, "sectionSpacing", mut s.metrics.section_spacing, 0.0, 80.0)?
+
+    let h = part(v, "header")?
+    set_flag(h, "visible", mut s.header.visible)?
+    set_flag(h, "showControls", mut s.header.show_controls)?
+    if text_of(h, "title")? is .Some(t) { s.header.title = .Some(first_letters(t, 32)) }
+
+    let f = part(v, "surfaces")?
+    s.surfaces.window = color_of(f, "window")?
+    s.surfaces.tile = color_of(f, "tile")?
+    s.surfaces.border = color_of(f, "border")?
+    s.surfaces.image = text_of(f, "image")?
+    if text_of(f, "imageFit")? is .Some(x) {
+        s.surfaces.image_fit = match x { "fill" => .Fill, "fit" => .Fit, "stretch" => .Stretch, "tile" => .Tile, _ => fail bad_skin("unknown imageFit $x") }
+    }
+
+    let i = part(v, "ink")?
+    s.ink = Ink {
+        primary: color_of(i, "primary")?, secondary: color_of(i, "secondary")?, cpu: color_of(i, "cpu")?, memory: color_of(i, "memory")?, gpu: color_of(i, "gpu")?,
+        thermal: color_of(i, "thermal")?, disk: color_of(i, "disk")?, network: color_of(i, "network")?, power: color_of(i, "power")?,
+    }
+
+    let t = part(v, "typography")?
+    set_real(t, "size", mut s.typography.size, 5.0, 24.0)?
+    set_flag(t, "monospaced", mut s.typography.monospaced)?
+    set_flag(t, "heading", mut s.typography.heading)?
+
+    let g = part(v, "meters")?
+    if text_of(g, "style")? is .Some(x) {
+        s.meters.style = match x { "bars" => .Bars, "gauge" => .Gauge, "graph" => .Graph, "vertical" => .Vertical, "rows" => .Rows, _ => fail bad_skin("unknown style $x") }
+    }
+    set_count(g, "segments", mut s.meters.segments, 4, 48)?
+    set_count(g, "columns", mut s.meters.columns, 1, 4)?
+    set_real(g, "unlit", mut s.meters.unlit, 0.0, 1.0)?
+    set_real(g, "height", mut s.meters.height, 16.0, 120.0)?
+    set_flag(g, "showsGrid", mut s.meters.shows_grid)?
+    set_real(g, "startAngle", mut s.meters.start_angle, 0.0, 360.0)?
+    set_real(g, "sweepAngle", mut s.meters.sweep_angle, 90.0, 330.0)?
+    set_count(g, "majorTicks", mut s.meters.major_ticks, 2, 13)?
+    set_real(g, "arcWidth", mut s.meters.arc_width, 0.0, 8.0)?
+    set_flag(g, "needle", mut s.meters.needle)?
+
+    for q in items_of(sub(v, "quadrants")) {
+        let known = false
+        for (c, key, _) in CHANNELS { if q.as_str() == .Some(key.clone()) { known = true; if s.quadrants.len() < 7 { s.quadrants.push(c) } } }
+        if !known { fail bad_skin("unknown reading in quadrants") }
+    }
+    if s.quadrants.is_empty() { s.quadrants = usual_quadrants() }
+
+    let w = part(v, "show")?
+    set_flag(w, "processes", mut s.show.processes)?
+    set_flag(w, "footer", mut s.show.footer)?
+    set_count(w, "processCount", mut s.show.process_count, 1, 12)?
+    set_real(part(v, "glow")?, "radius", mut s.glow, 0.0, 24.0)?
+
+    let p = part(v, "shape")?
+    s.shape = match text_of(p, "kind")? ?? "rectangle" {
+        "rectangle" => .Rectangle
+        "circle" => .Circle
+        "ellipse" => .Ellipse
+        "capsule" => .Capsule
+        "polygon" => {
+            let points: Vec<(f32, f32)> = []
+            for q in items_of(sub(p, "points")) {
+                let xy = items_of(q)
+                if xy.len() != 2 { fail bad_skin("a point needs two numbers") }
+                let .Some(x) = xy[0].as_f64() else { fail bad_skin("a point needs two numbers") }
+                let .Some(y) = xy[1].as_f64() else { fail bad_skin("a point needs two numbers") }
+                if points.len() < 64 { points.push((limit(x.to_f32(), 0.0, 1.0), limit(y.to_f32(), 0.0, 1.0))) }
+            }
+            let sides: u64 = 0
+            if points.len() < 3 {
+                points.clear()
+                set_count(p, "sides", mut sides, 3, 24)?
+            }
+            .Polygon { sides, points }
+        }
+        _ => fail bad_skin("unknown shape")
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+/// The background picture, checked before it is decoded. Nothing if the skin has none.
+pub fn Skin.picture(s: Skin) -> Option<image.Image> needs { std.sys.Fs } fails { Failure } {
+    let .Some(dir) = s.folder else { return .None }
+    let .Some(name) = s.surfaces.image else { return .None }
+    let elsewhere = Failure { message: "names a picture outside its own folder" }
+    // A plain file name only: no folders, no "..", and no links leading elsewhere.
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") { fail elsewhere }
+    let path = join(dir, name)
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => fail Failure { message: "is missing its picture $name" } }
+    if !(st.kind is .File) { fail elsewhere }
+    let big = Failure { message: "has a picture too large to display" }
+    if st.len > MAX_IMAGE { fail big }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Failure { message: "could not be read" } }
+    let caps = image.Caps { max_pixels: 4000000 }
+    let unreadable = Failure { message: "has a picture that can't be read" }
+    let .Some(h) = image.probe(bytes, image.Caps {}) else { fail unreadable }
+    if h.w > 4096 || h.h > 4096 || h.w.to_u64() * h.h.to_u64() > 4000000 { fail big }
+    let decoded = try image.decode(bytes, caps)
+    match move decoded { .Ok(i) => .Some(i), .Err(_) => fail unreadable }
+}
+
+fn read_skin(path: str) -> Skin needs { std.sys.Fs } fails { Failure } {
+    let folder = if target(path) is .Some(s) { s.kind is .Dir } else { false }
+    let json = if folder { join(path, "skin.json") } else { path.clone() }
+    let .Some(size) = file_size(json) else { fail Failure { message: if folder { "has no skin.json" } else { "could not be read" } } }
+    if size > MAX_MANIFEST { fail bad_skin("over 256 KB") }
+    let .Some(text) = read(json) else { fail Failure { message: "could not be read" } }
+    let s = Skin.parse(text)?
+    if folder { s.folder = .Some(path.clone()) }
+    let _ = s.picture()?
+    s
+}
+
+/// Built-in skins, then the user's, plus a message for each one that failed.
+pub fn load_skins(folder: str) -> (Vec<Skin>, Vec<str>) needs { std.sys.Fs } {
+    let skins: Vec<Skin> = []
+    let errors: Vec<str> = []
+    for j in BUILT_IN { if (try Skin.parse(j)) is .Ok(s) { skins.push(s) } }
+    let names = names_in(folder)
+    names.truncate(MAX_ENTRIES)
+    for file in names {
+        if !(file.ends_with(".tligskin") || file.ends_with(".json")) || file.starts_with(".") { continue }
+        let one = try read_skin(join(folder, file))
+        match move one {
+            .Ok(s) => if skins.any({ k => k.id == s.id || k.name == s.name }) { errors.push("$file repeats an existing skin name or id") } else { skins.push(s) }
+            .Err(e) => errors.push("$file ${e.message}")
+        }
+    }
+    (skins, errors)
+}
