@@ -1,0 +1,15 @@
+/// TLIG Benchmark: watch, record and benchmark a computer.
+Package {
+    name: "tlig-benchmark"
+    version: "0.2.0"
+    toolchain: "0.0.26"
+    src: "src"
+    entry: "tlig.main"
+    ffi: Ffi { symbols: ["recvmsg", "calloc", "socket", "setsockopt", "send", "recv", "close", "syscall", "setpriority", "sched_setaffinity", "statvfs", "dlopen", "dlsym", "@indirect", "malloc", "free", "aligned_alloc", "memcpy", "open", "pread", "pwrite", "fdatasync", "posix_fadvise", "wgpu*", "tlig_device_ready", "blood_linux_stage_layer", "bind", "listen", "accept4", "getpeername", "getsockname", "poll"] }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

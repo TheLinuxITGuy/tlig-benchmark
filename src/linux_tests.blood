@@ -1,0 +1,169 @@
+namespace tlig
+
+test "processor lists" {
+    assert cpu_list("0-3,8\n") == [0, 1, 2, 3, 8]
+    assert cpu_list("").is_empty()
+}
+
+test "usage from ticks" {
+    let .Some(a) = parse_ticks("cpu 100 0 50 800 50 0 0 0 0 0") else { assert false; return }
+    let .Some(b) = parse_ticks("cpu 150 0 75 850 75 0 0 0 0 0") else { assert false; return }
+    let .Some((usage, kernel)) = ticks_pct(a, b) else { assert false; return }
+    assert (usage - 50.0).abs() < 0.1 && (kernel - 16.66).abs() < 0.1
+    assert ticks_pct(b, b) is .None
+}
+
+test "a process line with an awkward name" {
+    let .Some(p) = parse_stat("42 (a) b (c)) S 1 42 42 0 -1 4194304 10 0 2 0 7 3 0 0 20 -5 4 0 9999 1000 25 18446744073709551615") else { assert false; return }
+    assert p.name == "a) b (c)" && p.state == "S" && p.ppid == 1
+    assert p.faults == 12 && p.ticks == 10 && p.nice == -5 && p.threads == 4 && p.start == 9999 && p.rss_pages == 25
+    assert parse_stat("nonsense") is .None && parse_stat(") (") is .None
+}
+
+test "app scopes" {
+    assert app_scope("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-Hyprland-foot-96.scope\n") == .Some("app-Hyprland-foot-96.scope")
+    assert app_scope("0::/system.slice/sshd.service\n") is .None
+}
+
+test "engine time of a graphics client" {
+    assert engine_ns("drm-client-id:\t7\ndrm-engine-gfx:\t100 ns\ndrm-engine-capacity-gfx:\t2\ndrm-engine-compute:\t5 ns\n") == .Some(("7", 105))
+    assert engine_ns("pos:\t0\n") is .None
+}
+
+test "graphics names and clocks" {
+    assert marketing("Rembrandt [Radeon 680M]") == "Radeon 680M"
+    assert marketing("Arc A770") == "Arc A770"
+    assert active_mhz("0: 400Mhz\n1: 1600Mhz *\n") == .Some(1600.0)
+    let ids = "# c\n1002  AMD\n\t1681  Rembrandt [Radeon 680M]\n\t\t1002 0001  Sub\n10de  NVIDIA\n"
+    assert pci_name(ids, "0x1002", "0x1681") == .Some("Rembrandt [Radeon 680M]")
+    assert pci_name(ids, "0x1002", "0x9999") is .None
+}
+
+test "PCI names" {
+    let m = pci_index("# c\n1002  AMD\n\t1681  Rembrandt [Radeon 680M]\n\t\t1002 0001  Sub\nC 00  Unclassified\n")
+    assert m.get_str("1002")? == "AMD" && m.get_str("10021681")? == "Rembrandt [Radeon 680M]" && m.len() == 2
+    let .Some(x) = parse_module("nvidia 100 3 nvidia_drm,nvidia_modeset, Live 0x0 (POE)") else { assert false; return }
+    assert x.users == 3 && x.used_by == "nvidia_drm, nvidia_modeset" && x.taint == "POE"
+}
+
+test "lines of open connections" {
+    let .Some((c, inode)) = parse_connection("   0: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0 100 0", "TCP") else { assert false; return }
+    assert c.local == "127.0.0.1" && c.local_port == 631 && c.state == "Listening" && inode == 12345 && c.exposure == .Local
+    let .Some((c, _)) = parse_connection("   1: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 0:0 00:0 0 0 0 7 1", "TCP 6") else { assert false; return }
+    assert c.exposure == .Network && c.local == "::"
+    let .Some((c, _)) = parse_connection("   1: 0501A8C0:C000 08080808:01BB 01 0:0 00:0 0 1000 0 7 1", "TCP") else { assert false; return }
+    assert c.local == "192.168.1.5" && c.exposure == .None && c.remote_port == 443
+    assert ip_text([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1]) == "2001:db8::1:0:0:1"
+    assert port_name(5903) == "VNC" && port_name(7) == ""
+}
+
+test "systemd services" {
+    let u = r#"[{"unit":"a.service","load":"loaded","active":"active","sub":"running","description":"A"},{"unit":"gone.service","load":"not-found","active":"inactive","sub":"dead","description":""}]"#
+    let f = r#"[{"unit_file":"a.service","state":"enabled","preset":null},{"unit_file":"b.service","state":"disabled","preset":null}]"#
+    let v = parse_systemd(u, f, false)
+    assert v.len() == 2
+    assert v[0].name == "a.service" && v[0].startup == "enabled"
+    assert v[1].name == "b.service" && v[1].state == "inactive"
+}
+
+test "OpenRC services" {
+    let v = parse_openrc("Runlevel: default\n sshd                     [  started  ]\n cronie     [  stopped  ]\n")
+    assert v.len() == 2 && v[0].name == "sshd" && v[0].state == "started" && v[0].startup == "default"
+}
+
+test "installed packages" {
+    let desktop: Set<str> = Set.new()
+    desktop.insert("x")
+    let v = parse_pacman("Name            : bash\nVersion         : 5.3\nDescription     : A shell: the shell\nRequired By     : a  b\nInstalled Size  : 9.50 MiB\n\nName            : x\nRequired By     : None\nInstalled Size  : 10.00 B\n\n", desktop)
+    assert v.len() == 2 && v[0].description == "A shell: the shell" && v[0].size == .Some(9961472) && !v[0].desktop
+    assert v[0].required_by == ["a", "b"] && v[1].required_by.is_empty() && v[1].desktop
+    let v = parse_packages("ii \tvim\t9.1\t4000\tVi IMproved\nrc \told\t1\t5\tgone\n", .Dpkg, 1024, desktop)
+    assert v.len() == 1 && v[0].size == .Some(4096000)
+    assert parse_size("1,5\u{a0}GB") == .Some(1500000000)
+}
+
+test "startup apps are turned off without touching the system's file" {
+    provide { std.sys.Host } {
+        let root = scratch("startup")?
+        let system = join(root, "sys")
+        let user = join(root, "user")
+        let original = "[Desktop Entry]\nName=Thing\nExec=thing --bg\nOnlyShowIn=GNOME;\n[Desktop Action x]\nName=Other\n"
+        write_atomic(join(system, "thing.desktop"), original)?
+        let v = scan_startup(user, system, "Hyprland")
+        assert v[0].name == "Thing" && v[0].enabled && v[0].other_desktop && v[0].system
+        write_override(user, v[0].path, v[0].id, false)?
+        let v = scan_startup(user, system, "GNOME")
+        assert v.len() == 1 && !v[0].enabled && !v[0].other_desktop && v[0].exec == "thing --bg"
+        write_override(user, v[0].path, v[0].id, true)?
+        assert scan_startup(user, system, "GNOME")[0].enabled
+        assert read(join(system, "thing.desktop")) == .Some(original)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+/// A new, empty folder for one test.
+pub fn scratch(name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = "/tmp/tlig-test-$name-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+test "samples this computer" {
+    provide { std.sys.Host, std.Unsafe } { provide { Raw, Nvml } { provide { Kernel.Live } {
+        let s = Sampler.open()
+        // Nothing to compare with yet.
+        assert s.sample(true).cpu.usage is .None
+        // The kernel counts in hundredths of a second, so let some of them pass.
+        let from = now()
+        while now() - from < 0.1 {}
+        let snap = s.sample(true)
+        assert snap.cpu.usage is .Some(_)
+        assert snap.mem.total > snap.mem.used && snap.mem.used > 0
+        let me = std.sys.Process.pid().to_i32()
+        let .Some(p) = snap.procs.find({ p => p.pid == me }) else { assert false; return }
+        assert p.mem > 0 && p.start > 0 && p.read_bps is .Ok(_)
+        assert !s.sample(false).procs.any({ p => p.pid == me })
+    } } }
+}
+
+test "counts a real connection and finds who listens" {
+    provide { std.sys.Host, std.Unsafe } { provide { Raw, Nvml } { provide { Kernel.Live } {
+        // One program listens and gets 50,000 bytes from another.
+        let child = std.sys.spawn_io(std.sys.argv_command(["python3", "-c", "import socket,os,sys\nl=socket.create_server(('127.0.0.1',0))\na=socket.create_connection(l.getsockname())\nb,_=l.accept()\na.sendall(b'x'*50000)\nn=0\nwhile n<50000: n+=len(b.recv(65536))\nprint(l.getsockname()[1],os.fstat(b.fileno()).st_ino,os.getpid(),flush=True)\nsys.stdin.read()"]), std.sys.SpawnOptions { stdin: .Pipe, ..streams(.Capture, .Null) })?
+        let line = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(line.view_of()).contains("\n") { if (try child.read_stdout_some(mut line)) is .Ok(n) { if n > 0 { continue } }; break }
+        let n = numbers(std.text.from_utf8_lossy(line.view_of()))
+        let socks: Vec<(u32, u64)> = []
+        let answered = Kernel.tcp_bytes(mut socks)
+        let listening = list_connections()
+        std.sys.IoChild.abort(move child)
+        assert answered && n.len() == 3
+        assert socks.contains((n[1].to_u32(), 50000))
+        assert listening.any({ c => c.local_port == n[0] && c.state == "Listening" && c.pid == .Some(n[2].to_i32()) && c.exposure == .Local })
+    } } }
+}
+
+test "never signals a process number that is used again" {
+    provide { std.sys.Host, std.Unsafe } { provide { Raw, Nvml } { provide { Kernel.Live } {
+        let child = std.sys.spawn_io(std.sys.argv_command(["sleep", "30"]), streams(.Null, .Null))?
+        let pid = child.pid().to_i32()
+        let done = try signal_safely(pid)
+        let status = std.sys.IoChild.close(move child)?.status
+        done?
+        // SIGTERM, not the SIGKILL that was meant for another process.
+        assert status == .Signal(15)
+    } } }
+}
+
+fn signal_safely(pid: i32) needs { Host } fails { Failure } {
+    let .Some(st) = proc_stat(pid) else { fail Failure { message: "not there" } }
+    if (try act(ProcId { pid, start: st.start + 1 }, .Kill)) is .Ok(_) { fail Failure { message: "signalled another process" } }
+    let id = ProcId { pid, start: st.start }
+    act(id, .Suspend)?
+    act(id, .Resume)?
+    set_nice(id, 5)?
+    set_affinity(id, [0])?
+    if affinity(pid) != [0] { fail Failure { message: "affinity" } }
+    if proc_stat(pid) is .Some(s) { if s.nice != 5 { fail Failure { message: "priority" } } }
+    act(id, .End)?
+}

@@ -1,0 +1,396 @@
+/// The pages Processes and App history.
+namespace tlig
+
+const PROCESS_COLUMNS: [Col; 12] = [
+    Col { id: "Name", width: 260.0 }
+    Col { id: "PID", width: 70.0, right: true }
+    Col { id: "Status", width: 100.0 }
+    Col { id: "User", width: 80.0 }
+    Col { id: "CPU", width: 80.0, right: true }
+    Col { id: "Memory", width: 90.0, right: true }
+    Col { id: "Disk", width: 90.0, right: true }
+    Col { id: "Network", width: 90.0, right: true }
+    Col { id: "GPU", width: 70.0, right: true }
+    Col { id: "Energy", width: 70.0, right: true }
+    Col { id: "Threads", width: 70.0, right: true }
+    Col { id: "Priority", width: 70.0, right: true }
+]
+
+const PRIORITIES: [(str, i32); 5] = [("Very low", 19), ("Low", 10), ("Normal", 0), ("High", -5), ("Very high", -15)]
+
+/// One line of the table: a heading, an app with its totals, or a process.
+struct Row {
+    /// See `proc_of`. Empty for a heading.
+    id: str = "",
+    depth: u64 = 0,
+    kids: bool = false,
+    open: bool = false,
+    name: str,
+    image: Option<ui.ImageId> = .None,
+    p: Option<Proc> = .None,
+}
+
+fn add_reading(sum: Reading<f32>, x: Reading<f32>) -> Reading<f32> {
+    match x {
+        .Ok(b) => if sum is .Ok(a) { .Ok(a + b) } else { .Ok(b) }
+        _ => if sum is .Ok(_) { sum.clone() } else { x.clone() }
+    }
+}
+
+/// `root` with everything its helpers use added.
+fn total_of(root: Proc, all: Vec<Proc>) -> Proc {
+    let t = Proc { cpu: 0.0, mem: 0, threads: 0, read_bps: .Unsupported, write_bps: .Unsupported, net_bps: .Unsupported, gpu: .Unsupported, ..root.clone() }
+    for p in all {
+        t.cpu += p.cpu
+        t.mem += p.mem
+        t.threads += p.threads
+        t.read_bps = add_reading(t.read_bps, p.read_bps)
+        t.write_bps = add_reading(t.write_bps, p.write_bps)
+        t.net_bps = add_reading(t.net_bps, p.net_bps)
+        t.gpu = add_reading(t.gpu, p.gpu)
+    }
+    t
+}
+
+pub fn order_of(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+pub fn turned(o: std.Ordering, up: bool) -> std.Ordering { if up { o } else { o.reverse() } }
+
+fn compare_procs(a: Proc, b: Proc, by: str) -> std.Ordering {
+    match by {
+        "PID" => a.pid.cmp(b.pid)
+        "Status" => std.text.cmp(a.state_name(), b.state_name())
+        "User" => std.text.cmp(a.facts.user, b.facts.user)
+        "CPU" => order_of(a.cpu, b.cpu)
+        "Memory" => a.mem.cmp(b.mem)
+        "Disk" => order_of(a.disk_bps() ?? -1.0, b.disk_bps() ?? -1.0)
+        "Network" => order_of(a.net_bps.get() ?? -1.0, b.net_bps.get() ?? -1.0)
+        "GPU" => order_of(a.gpu.get() ?? -1.0, b.gpu.get() ?? -1.0)
+        "Energy" => order_of(a.energy_score(), b.energy_score())
+        "Threads" => a.threads.cmp(b.threads)
+        "Priority" => a.nice.cmp(b.nice)
+        _ => std.text.cmp(a.facts.name.lower(), b.facts.name.lower())
+    }
+}
+
+/// How the list is asked for.
+struct Wanted { by: str, up: bool, filter: str }
+
+fn Wanted.sort(o: Wanted, mut v: Vec<Proc>) {
+    // PID last, so rows with equal values keep still.
+    v.sort_by { x, y => turned(compare_procs(x, y, o.by), o.up).then(x.pid.cmp(y.pid)) }
+}
+
+fn Wanted.hit(o: Wanted, p: Proc) -> bool { matches(o.filter, [p.facts.name.clone(), p.facts.user.clone(), "${p.pid}", p.facts.cmdline.clone()]) }
+
+fn State.app_of(a: State, p: Proc) -> Option<(str, Option<ui.ImageId>)> { a.icons.find([p.facts.name.clone(), last_part(p.facts.exe)]) }
+fn State.image_of(a: State, p: Proc) -> Option<ui.ImageId> { if a.app_of(p) is .Some((_n, i)) { i } else { .None } }
+
+fn State.flat(a: State, o: Wanted, mut rows: Vec<Row>, move v: Vec<Proc>, depth: u64) {
+    o.sort(mut v)
+    for p in v { rows.push(Row { id: proc_row(p.id()), depth, name: p.facts.name.clone(), image: a.image_of(p), p: .Some(p.clone()) }) }
+}
+
+struct AppRow { root: Proc, all: Vec<Proc>, group: str }
+
+/// Apps with all their helper processes added up, then everything else.
+fn State.by_app(a: State, o: Wanted, mut rows: Vec<Row>, all: Vec<Proc>) {
+    let groups: Map<str, Vec<Proc>> = Map.new()
+    let (back, system): (Vec<Proc>, Vec<Proc>) = ([], [])
+    for p in all {
+        if p.facts.app is .Some(g) {
+            let v = groups.get_cloned_str(g) ?? []
+            v.push(p.clone())
+            let _ = groups.put(g.clone(), v)
+        } else if p.facts.uid == a.me && !p.facts.kernel { back.push(p.clone()) } else { system.push(p.clone()) }
+    }
+    let roots: Vec<AppRow> = []
+    for (g, v) in groups.entries() {
+        let first: Option<Proc> = .None
+        for p in v {
+            if v.any({ q => q.pid == p.ppid }) { continue }
+            if first is .Some(f) { if f.pid <= p.pid { continue } }
+            first = .Some(p.clone())
+        }
+        let root = total_of(first ?? v[0].clone(), v)
+        let named = if a.app_of(root) is .Some((n, _)) { matches(o.filter, [n]) } else { false }
+        if o.hit(root) || named || v.any({ p => o.hit(p) }) { roots.push(AppRow { root, all: v.clone(), group: g.clone() }) }
+    }
+    roots.sort_by { x, y => turned(compare_procs(x.root, y.root, o.by), o.up).then(x.root.pid.cmp(y.root.pid)) }
+    rows.push(Row { name: "${a.t("Apps")} (${roots.len()})" })
+    for x in roots {
+        let known = a.app_of(x.root)
+        if known is .None { for p in x.all { known = a.app_of(p); if known is .Some(_) { break } } }
+        let (name, image) = known ?? (x.root.facts.name.clone(), .None)
+        let n = x.all.len()
+        let open = a.open.contains(x.group.clone())
+        rows.push(Row { id: if n > 1 { "${proc_row(x.root.id())}|${x.group}" } else { proc_row(x.root.id()) }, kids: n > 1, open, name: if n > 1 { "$name ($n)" } else { name }, image, p: .Some(x.root.clone()) })
+        if open && n > 1 { a.flat(o, mut rows, x.all.clone(), 1) }
+    }
+    for (name, list) in [("Background processes", back), ("System", system)] {
+        let v = list.filter { p => o.hit(p) }
+        rows.push(Row { name: "${a.t(name)} (${v.len()})" })
+        a.flat(o, mut rows, v, 0)
+    }
+}
+
+struct Forest { kids: Map<i32, Vec<Proc>>, keep: Set<i32>, filtering: bool }
+
+fn State.by_parent(a: State, o: Wanted, mut rows: Vec<Row>, all: Vec<Proc>) {
+    let at: Map<i32, u64> = Map.new()
+    for i in 0..all.len() { let _ = at.put(all[i].pid, i) }
+    let f = Forest { kids: Map.new(), keep: Set.new(), filtering: !o.filter.trim().is_empty() }
+    let roots: Vec<Proc> = []
+    for p in all {
+        if at.contains(p.ppid) && p.ppid != p.pid {
+            let v = f.kids.get_cloned(p.ppid) ?? []
+            v.push(p.clone())
+            let _ = f.kids.put(p.ppid, v)
+        } else { roots.push(p.clone()) }
+        // A match keeps its parents, so you can see where it belongs.
+        if !o.hit(p) { continue }
+        let (pid, up) = (p.pid, p.ppid)
+        while !f.keep.contains(pid) {
+            let _ = f.keep.insert(pid)
+            let .Some(i) = at.get_cloned(up) else { break }
+            pid = up
+            up = all[i].ppid
+        }
+    }
+    a.branch(o, f, mut rows, roots, 0)
+}
+
+fn State.branch(a: State, o: Wanted, f: Forest, mut rows: Vec<Row>, move v: Vec<Proc>, depth: u64) {
+    o.sort(mut v)
+    for p in v {
+        if !f.keep.contains(p.pid) { continue }
+        let id = proc_row(p.id())
+        let kids = f.kids.get_cloned(p.pid)
+        // Here the list holds what was closed: a tree starts fully open.
+        let open = f.filtering || !a.open.contains(id.clone())
+        rows.push(Row { id, depth, kids: kids is .Some(_), open, name: p.facts.name.clone(), image: a.image_of(p), p: .Some(p.clone()) })
+        if open && depth < 60 { if kids is .Some(k) { a.branch(o, f, mut rows, k.clone(), depth + 1) } }
+    }
+}
+
+fn State.process_rows(a: State, s: Snapshot) -> Vec<Row> {
+    let (by, up) = sort_of(a.settings, "processes", ("CPU", false))
+    let o = Wanted { by, up, filter: a.list("processes").filter }
+    let all = s.procs.filter { p => a.settings.kernel_threads || !p.facts.kernel }
+    let rows: Vec<Row> = []
+    match a.settings.process_view {
+        "Tree" => a.by_parent(o, mut rows, all)
+        "List" => a.flat(o, mut rows, all.filter { p => o.hit(p) }, 0)
+        _ => a.by_app(o, mut rows, all)
+    }
+    rows
+}
+
+fn reading_cell(r: Reading<f32>, shown: str, full: f32, c: ui.Color) -> Cell {
+    match r {
+        .Ok(x) => .Bar(shown.clone(), x / full, c)
+        .Denied(_) => .Dim(I_LOCK_SIMPLE)
+        _ => .Dim("—")
+    }
+}
+
+fn process_cell(a: State, r: Row, col: str, cores: f32) -> Cell {
+    let p = a.palette
+    let bits = a.settings.bits
+    let .Some(q) = r.p else { return if col == "Name" { .Tone(r.name.clone(), p.accent) } else { .Dim("") } }
+    match col {
+        "Name" => .Tree { depth: r.depth, kids: r.kids, open: r.open, image: r.image, name: r.name.clone() }
+        "PID" => .Num("${q.pid}")
+        "Status" => if q.state == "Z" || q.state == "T" { .Tone(a.t(q.state_name()), p.warn) } else { .Dim(a.t(q.state_name())) }
+        "User" => .Text(q.facts.user.clone())
+        "CPU" => .Bar(pct_text(q.cpu), q.cpu * cores / 400.0, p.cpu)
+        "Memory" => .Bar(bytes_text(q.mem), q.mem.to_f32() / 4000000000.0, p.mem)
+        "Disk" => if q.disk_bps() is .Some(x) { .Bar(rate_text(x, false), x / 100000000.0, p.disk) } else { reading_cell(q.read_bps, "", 1.0, p.disk) }
+        "Network" => reading_cell(q.net_bps, rate_text(q.net_bps.get() ?? 0.0, bits), 20000000.0, p.net)
+        "GPU" => reading_cell(q.gpu, pct_text(q.gpu.get() ?? 0.0), 100.0, p.gpu)
+        "Energy" => .Num(fixed(q.energy_score().to_f64(), 1))
+        "Threads" => .Num("${q.threads}")
+        _ => .Num("${q.nice}")
+    }
+}
+
+fn processes_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let s = a.shown()
+    let narrow = r.w < 720.0
+    beside_or_below(mut v, "views", narrow, { mut v =>
+        for n in ["Apps", "Tree", "List"] { choice(mut v, a, n, a.t(n), a.settings.process_view == n, .ProcessView(n.clone())) }
+        gap(mut v, "gap", 8.0)
+        search(mut v, a, "processes", "Name, user, PID or command")
+    }, { mut v =>
+        check(mut v, a, "kernel", a.t("Kernel threads"), a.settings.kernel_threads, true, .Settings(Settings { kernel_threads: !a.settings.kernel_threads, ..a.settings.clone() }))
+        words(mut v, "count", "${s.cpu.processes} ${a.t("processes")}", 13.5, p.dim)
+    })
+    let rows = a.process_rows(s)
+    let at: Option<u64> = .None
+    let current: Option<Proc> = .None
+    if a.proc is .Some(id) {
+        let want = proc_row(id)
+        // The row that was picked, or another one of the same process.
+        let picked = a.list("processes").chosen
+        at = rows.find_index({ x => x.id == picked && x.id.starts_with(want) })
+        if at is .None { at = rows.find_index({ x => x.id == want || x.id.starts_with("$want|") }) }
+        for q in s.procs { if q.id() == id { current = .Some(q.clone()) } }
+    }
+    let room = r.h - LINE_H * (if narrow { 2.0 } else { 1.0 })
+    let h = room
+    if current is .Some(_) { h -= drawer_height(a, "process", 210.0, h) }
+    let cores = std.num.max(s.cpu.cores.len(), 1).to_f32()
+    let ids: Vec<str> = []
+    for x in rows { ids.push(x.id.clone()) }
+    table(mut v, a, "processes", r.w, h, PROCESS_COLUMNS, ("CPU", false), ids, at, true) { i, c => process_cell(a, rows[i], c, cores) }
+    if current is .Some(q) {
+        drawer(mut v, a, "process", r.w, drawer_height(a, "process", 210.0, room)) { mut v => process_details(mut v, a, q, s, at is .None, r.w) }
+        let row = if at is .Some(i) { ids[i].clone() } else { proc_row(q.id()) }
+        v.key(.Delete, ui.Mods {}, a.process_deed(row, "End"))
+    }
+}
+
+fn process_details(mut v: ui.View<Msg>, a: State, q: Proc, s: Snapshot, hidden: bool, w: f32) {
+    let p = a.palette
+    beside_or_below(mut v, "head", w < 640.0, { mut v =>
+        title(mut v, a, "name", "${q.facts.name} (${q.pid})", 18.0)
+    }, { mut v =>
+        v.space()
+        if hidden {
+            badge(mut v, "hidden", a.t("Hidden by the filter or inside a closed group"), p.warn)
+            button(mut v, a, "Show it in the list", .ShowInList)
+        }
+        press(mut v, a, "files", Btn { icon: I_FOLDER_OPEN, label: a.t("Open files"), chosen: .Some(a.show_files) }, .ToggleFiles)
+        for x in ["End", "Force stop"] { button(mut v, a, x, a.process_deed(proc_row(q.id()), x)) }
+        icon_button(mut v, a, I_X, "Close details", .Unpick("processes"))
+    })
+    if !q.facts.cmdline.is_empty() {
+        one_line(mut v, "command", q.facts.cmdline, w - 8.0, 13.0, p.dim, BODY)
+        tip(mut v, a, q.facts.cmdline)
+    }
+    if a.show_files { open_files_list(mut v, a, q, w); return }
+    let parent = "${q.ppid}"
+    for x in s.procs { if x.pid == q.ppid { parent = "${x.facts.name} (${x.pid})" } }
+    let age = std.f64.max(s.cpu.uptime - q.start.to_f64() / TICKS_PER_SECOND, 0.0)
+    let bits = a.settings.bits
+    stats(mut v, a, "numbers", w - 12.0, [
+        (a.t("Status"), a.t(q.state_name())),
+        (a.t("User"), q.facts.user.clone()),
+        (a.t("Parent"), parent),
+        (a.t("Started"), datetime(s.t - age, a.zone)),
+        (a.t("Running for"), uptime_text(age)),
+        (a.t("CPU"), pct_text(q.cpu)),
+        (a.t("CPU time"), uptime_text(q.cpu_time)),
+        (a.t("Threads"), "${q.threads}"),
+        (a.t("Priority"), "${q.nice}"),
+        (a.t("Memory"), bytes_text(q.mem)),
+        (a.t("Page faults"), thousands(q.faults)),
+        (a.t("Read"), reading(q.read_bps, { x => rate_text(x, false) })),
+        (a.t("Write"), reading(q.write_bps, { x => rate_text(x, false) })),
+        (a.t("Network (TCP)"), reading(q.net_bps, { x => rate_text(x, bits) })),
+        (a.t("GPU"), reading(q.gpu, { x => pct_text(x) })),
+        (a.t("Program"), some_text(q.facts.exe)),
+    ])
+}
+
+fn open_files_list(mut v: ui.View<Msg>, a: State, q: Proc, w: f32) {
+    let p = a.palette
+    let mine = a.files_of == .Some(q.id())
+    if !mine || a.files.value is .None { spinner(mut v, a, "reading"); return }
+    if a.files.value is .Some(.Err(e)) { notice(mut v, a, "error", p.warn, e.message) }
+    if a.files.value is .Some(.Ok(files)) {
+        if files.is_empty() { words(mut v, "none", "No regular files are open.", 14.0, p.dim); return }
+        words(mut v, "count", "${files.len()} files open. Reading ${reading(q.read_bps, { x => rate_text(x, false) })}, writing ${reading(q.write_bps, { x => rate_text(x, false) })}.", 13.5, p.dim)
+        for i in 0..std.num.min(files.len(), 300) {
+            let f = files[i]
+            v.row_at("file", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                one_line(mut v, "mode", f.mode, 90.0, 13.0, if f.mode == "read" { p.dim } else { p.warn }, BODY)
+                num(mut v, "at", padded(bytes_text(f.pos), 9, false), 12.5, p.dim)
+                tip(mut v, a, "Position in the file")
+                one_line(mut v, "path", f.path, w - 210.0, 14.0, p.text, BODY)
+            }
+        }
+    }
+}
+
+/// What a button or menu line does with a row of the list of processes.
+fn State.process_deed(a: State, row: str, what: str) -> Msg {
+    let (id, group) = cut(row, "|") ?? (row.clone(), "")
+    let .Some(pid) = proc_of(id) else { return .Wake }
+    let q = Proc {}
+    // An app row stands for every process in it.
+    let ids: Vec<ProcId> = []
+    for p in a.shown().procs {
+        if p.id() == pid { q = p.clone() }
+        if !group.is_empty() && (p.facts.app ?? "") == group { ids.push(p.id()) }
+    }
+    if ids.is_empty() { ids.push(pid) }
+    let name = q.facts.name
+    let who = if ids.len() > 1 { "$name and its ${ids.len()} processes" } else { "$name (PID ${pid.pid})" }
+    match what {
+        "End" => .Ask(Question { title: "End $name?", body: "$who will be asked to close. Anything unsaved in it may be lost.", button: "End", does: [.Signal { name, ids, action: .End }] })
+        "Force stop" => .Ask(Question { title: "Force $name to stop?", body: "$who will stop at once, without saving anything. If the system needs it, your session may end.", button: "Force stop", does: [.Signal { name, ids, action: .Kill }] })
+        "Suspend" => .Ask(Question { title: "Suspend $name?", body: "$who will freeze until you choose Resume. Suspending part of the desktop can lock up the screen.", button: "Suspend", does: [.Signal { name, ids, action: .Suspend }] })
+        "Resume" => .Signal { name, ids, action: .Resume }
+        "Processors…" => .Processors { name, id: pid }
+        "Open files" => .Both([.Select(pid), .ToggleFiles])
+        "Open file location" => if q.facts.exe.is_empty() { .Complain("Linux doesn't show where this program is, because it belongs to another user.") } else { .Reveal(cut_end(q.facts.exe, " (deleted)")) }
+        _ => .Copy(q.facts.cmdline.clone())
+    }
+}
+
+/// `s` without `end`.
+pub fn cut_end(s: str, end: str) -> str { if s.ends_with(end) { s[0..s.len - end.len].clone() } else { s.clone() } }
+
+fn State.process_menu(a: State, row: str) -> Vec<MenuItem> {
+    let v: Vec<MenuItem> = []
+    for x in ["End", "Force stop", "Suspend", "Resume", "Processors…", "Open files", "Open file location", "Copy command"] { v.push(item(a.t(x), a.process_deed(row, x))) }
+    let (id, _) = cut(row, "|") ?? (row.clone(), "")
+    let .Some(pid) = proc_of(id) else { return v }
+    v.push(MenuItem { label: a.t("Priority"), mark: .Title })
+    for q in a.shown().procs {
+        if q.id() != pid { continue }
+        for (n, nice) in PRIORITIES { v.push(option_of(a.t(n), q.nice == nice, .Nice { name: q.facts.name.clone(), id: pid, nice, level: n.clone() })) }
+    }
+    v
+}
+
+fn history_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let narrow = r.w < 760.0
+    beside_or_below(mut v, "top", narrow, { mut v =>
+        search(mut v, a, "history", "Filter")
+        button(mut v, a, "Clear history", .Ask(Question { title: "Clear app history?", body: "The totals for every app start again from zero.", button: "Clear", does: [.ClearHistory] }))
+    }, { mut v =>
+        words(mut v, "since", "${a.t("Since")} ${datetime(a.history.since, a.zone)}. Counted while TLIG Benchmark is open.", 13.5, p.dim)
+    })
+    let (by, up) = sort_of(a.settings, "history", ("CPU time", false))
+    let filter = a.list("history").filter
+    let list: Vec<(str, Usage)> = []
+    let top = 1.0f64
+    for (n, u) in a.history.apps.entries() { if matches(filter, [n.clone()]) { list.push((n.clone(), u)); top = std.f64.max(top, u.cpu_s) } }
+    list.sort_by { x, y =>
+        let o = match by {
+            "CPU time" => order_f64(x.1.cpu_s, y.1.cpu_s)
+            "Read" => order_f64(x.1.read, y.1.read)
+            "Written" => order_f64(x.1.write, y.1.write)
+            "Network" => order_f64(x.1.net, y.1.net)
+            _ => std.text.cmp(x.0.lower(), y.0.lower())
+        }
+        turned(o, up).then(std.text.cmp(x.0, y.0))
+    }
+    let ids: Vec<str> = []
+    for x in list { ids.push(x.0.clone()) }
+    table(mut v, a, "history", r.w, r.h - 34.0, [Col { id: "Name", width: 280.0 }, Col { id: "CPU time", width: 120.0, right: true }, Col { id: "Read", width: 120.0, right: true }, Col { id: "Written", width: 120.0, right: true }, Col { id: "Network", width: 120.0, right: true }], ("CPU time", false), ids, .None, false) { i, c =>
+        let (n, u) = list[i].clone()
+        match c {
+            "Name" => .App(a.icons.image([n.clone()]), n)
+            "CPU time" => .Bar(uptime_text(u.cpu_s), (u.cpu_s / top).to_f32(), p.cpu)
+            "Read" => .Num(bytes_text(u.read.to_u64()))
+            "Written" => .Num(bytes_text(u.write.to_u64()))
+            _ => .Num(bytes_text(u.net.to_u64()))
+        }
+    }
+}
+
+pub fn order_f64(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

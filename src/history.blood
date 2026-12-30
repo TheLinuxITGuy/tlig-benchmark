@@ -1,0 +1,46 @@
+/// App history: what each app has used in total while TLIG Benchmark ran.
+namespace tlig
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Usage { cpu_s: f64 = 0.0, read: f64 = 0.0, write: f64 = 0.0, net: f64 = 0.0 }
+
+@derive(std.Json)
+struct SavedHistory { since: f64 = 0.0, apps: Map<str, Usage> = Map.new() }
+
+pub struct AppHistory { since: f64 = 0.0, apps: Map<str, Usage> = Map.new(), last: f64 = 0.0 }
+
+fn history_path(vars: Vars) -> str { join(vars.data(), "app-history.json") }
+
+pub fn AppHistory.load(vars: Vars) -> AppHistory needs { std.sys.Fs, std.sys.Clock } {
+    let text = read(history_path(vars)) ?? "{}"
+    let h = try { std.json.decode<SavedHistory>(text)? } catch { std.json.Bad { .. } => SavedHistory {} }
+    AppHistory { since: if h.since == 0.0 { now() } else { h.since }, apps: h.apps.clone() }
+}
+
+/// Losing a few minutes of history is no reason to bother anyone.
+pub fn AppHistory.save(h: AppHistory, vars: Vars) needs { std.sys.Fs } {
+    let _ = try write_atomic(history_path(vars), std.json.encode(SavedHistory { since: h.since, apps: h.apps.clone() }))
+}
+
+pub fn AppHistory.add(mut h: AppHistory, s: Snapshot) {
+    let dt = s.t - h.last
+    let first = h.last == 0.0
+    h.last = s.t
+    // After sleep the gap is huge, and the last rate says nothing about it.
+    if first || dt <= 0.0 || dt > 30.0 { return }
+    let cores = std.num.max(s.cpu.cores.len(), 1).to_f64()
+    for p in s.procs {
+        if p.facts.kernel { continue }
+        let more = Usage {
+            cpu_s: p.cpu.to_f64() / 100.0 * cores * dt,
+            read: (p.read_bps.get() ?? 0.0).to_f64() * dt,
+            write: (p.write_bps.get() ?? 0.0).to_f64() * dt,
+            net: (p.net_bps.get() ?? 0.0).to_f64() * dt,
+        }
+        if more == (Usage {}) { continue }
+        let u = h.apps.get_cloned_str(p.facts.name) ?? Usage {}
+        let _ = h.apps.put(p.facts.name.clone(), Usage {
+            cpu_s: u.cpu_s + more.cpu_s, read: u.read + more.read, write: u.write + more.write, net: u.net + more.net,
+        })
+    }
+}

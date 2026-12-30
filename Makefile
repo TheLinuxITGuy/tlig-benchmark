@@ -6,35 +6,59 @@
 #   make install-user     install to ~/.local instead, no sudo
 #   make uninstall-user
 #   make test
+#   make test-cli         run the finished program and check what it prints
 #
 # Packagers: install honours DESTDIR= and PREFIX=.
 
 PREFIX ?= /usr/local
 DESTDIR ?=
-CARGO ?= cargo
+
+# The Blood compiler and the Clang that finds wgpu-native. By default they are
+# downloaded into .toolchain (see scripts/toolchain.sh); set both to use your own.
+TOOLCHAIN := $(CURDIR)/.toolchain
+BLOOD ?= $(TOOLCHAIN)/blood/blood
+CLANG ?= $(TOOLCHAIN)/bin/clang
+RUN_BLOOD = BLOOD_TOOLCHAIN=local BLOOD_CC='$(CLANG)' '$(BLOOD)'
 
 BIN := tlig-benchmark
 ID := io.github.thelinuxitguy.TligBenchmark
+SHARE := $(DESTDIR)$(PREFIX)/share/$(BIN)
 APPS := $(DESTDIR)$(PREFIX)/share/applications
 ICONS := $(DESTDIR)$(PREFIX)/share/icons/hicolor
 MIME := $(DESTDIR)$(PREFIX)/share/mime
 
-.PHONY: all build test install uninstall install-user uninstall-user clean
+.PHONY: all toolchain build test test-cli lint install uninstall install-user uninstall-user clean distclean
 
 all: build
 
-build:
-	$(CARGO) build --release --locked
+toolchain:
+ifeq ($(BLOOD),$(TOOLCHAIN)/blood/blood)
+	@scripts/toolchain.sh '$(TOOLCHAIN)'
+endif
 
-# Tests keep their settings and keys apart from yours.
-test:
-	XDG_DATA_HOME=$(CURDIR)/target/test-home XDG_CONFIG_HOME=$(CURDIR)/target/test-home $(CARGO) test --locked
+build: toolchain
+	@mkdir -p build
+	$(RUN_BLOOD) build -o build/$(BIN)
 
-# install never builds, so "sudo make install" can't leave root-owned files in target/.
+test: toolchain
+	$(RUN_BLOOD) test
+
+# Keeps its settings and recordings apart from yours.
+test-cli:
+	@test -x build/$(BIN) || { echo "Run 'make' first."; exit 1; }
+	scripts/test-cli.sh build/$(BIN)
+
+lint: toolchain
+	$(RUN_BLOOD) check
+	$(RUN_BLOOD) lint
+
+# install never builds, so "sudo make install" can't leave root-owned files in build/.
 install:
-	@test -x target/release/$(BIN) || { echo "Run 'make' first, as your normal user."; exit 1; }
-	install -Dm755 target/release/$(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
-	install -d $(APPS)
+	@test -x build/$(BIN) || { echo "Run 'make' first, as your normal user."; exit 1; }
+	install -Dm755 build/$(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
+	install -d $(SHARE)/fonts $(APPS)
+	install -m644 assets/channel.png assets/remote.html $(SHARE)
+	install -m644 assets/fonts/* $(SHARE)/fonts
 	sed 's|^Exec=$(BIN)|Exec=$(PREFIX)/bin/$(BIN)|' data/$(ID).desktop > $(APPS)/$(ID).desktop
 	chmod 644 $(APPS)/$(ID).desktop
 	install -Dm644 data/$(ID).svg $(ICONS)/scalable/apps/$(ID).svg
@@ -46,6 +70,7 @@ install:
 	fi
 
 uninstall:
+	rm -rf $(SHARE)
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN) $(APPS)/$(ID).desktop $(ICONS)/scalable/apps/$(ID).svg $(MIME)/packages/$(ID).xml
 	@if [ -z "$(DESTDIR)" ]; then \
 		update-desktop-database -q $(APPS) 2>/dev/null || true; \
@@ -60,4 +85,7 @@ uninstall-user:
 	$(MAKE) uninstall PREFIX=$(HOME)/.local
 
 clean:
-	$(CARGO) clean
+	rm -rf build
+
+distclean: clean
+	rm -rf .toolchain

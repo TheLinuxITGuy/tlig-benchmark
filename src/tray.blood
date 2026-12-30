@@ -1,0 +1,269 @@
+/// The notification-area icon: a live CPU and memory meter that stays after the window is closed.
+/// It runs as its own small process and speaks the StatusNotifierItem and dbusmenu protocols.
+namespace tlig
+
+const ITEM: str = "org.kde.StatusNotifierItem"
+const WATCHER: str = "org.kde.StatusNotifierWatcher"
+const DBUSMENU: str = "com.canonical.dbusmenu"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const ITEM_PATH: str = "/StatusNotifierItem"
+const MENU_PATH: str = "/MenuBar"
+const TRAY_MS: u64 = 3000
+const ICON: u64 = 32
+const NODE: str = "(ia{sv}av)"
+const ICONS: str = "a(iiay)"
+const TIP: str = "(sa(iiay)ss)"
+
+pub enum TrayDeed { Nothing, Open, Popout, Quit }
+
+/// What the icon and its menu show.
+@derive(Eq)
+pub struct Tray { cpu: f32 = 0.0, mem: f32 = 0.0, lines: Vec<str> = [], version: u64 = 1 }
+
+/// Two segmented columns, CPU green and memory purple, as alpha, red, green and blue.
+pub fn tray_icon(cpu: f32, mem: f32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..ICON {
+        for x in 0..ICON {
+            let cpu_side = x >= 4 && x <= 13
+            // Six segments of four pixels with gaps of one.
+            if !(cpu_side || (x >= 18 && x <= 27)) || y == 0 || (y - 1) % 5 == 4 || (y - 1) / 5 >= 6 {
+                for _i in 0u64..4 { out.push(0) }
+                continue
+            }
+            let value = if cpu_side { cpu } else { mem }
+            let lit = (5 - (y - 1) / 5).to_f32() * 100.0 / 6.0 < std.f32.max(value, 1.0)
+            let c: [u8; 3] = if cpu_side { [0x4a, 0xde, 0x80] } else { [0xc0, 0x84, 0xfc] }
+            out.push(if lit { 255 } else { 70 })
+            for b in c { out.push(b) }
+        }
+    }
+    out
+}
+
+fn Tray.icons(t: Tray) -> Value { .List([Value.Group([Value.Number(ICON), Value.Number(ICON), Value.Bytes(tray_icon(t.cpu, t.mem))])]) }
+fn Tray.tip(t: Tray) -> Value { .Group([Value.Text(""), Value.List([]), Value.Text(APP_NAME), Value.Text(std.text.join(t.lines, "\n"))]) }
+
+/// Everything the notification area may ask about the icon: the name, its type and the value.
+fn Tray.facts(t: Tray) -> Vec<(str, str, Value)> {
+    [
+        ("Category", "s", Value.Text("Hardware"))
+        ("Id", "s", Value.Text(BIN))
+        ("Title", "s", Value.Text(APP_NAME))
+        ("Status", "s", Value.Text("Active"))
+        ("WindowId", "i", Value.Number(0))
+        ("IconName", "s", Value.Text(""))
+        ("IconThemePath", "s", Value.Text(""))
+        ("IconPixmap", ICONS, t.icons())
+        ("OverlayIconName", "s", Value.Text(""))
+        ("OverlayIconPixmap", ICONS, Value.List([]))
+        ("AttentionIconName", "s", Value.Text(""))
+        ("AttentionIconPixmap", ICONS, Value.List([]))
+        ("AttentionMovieName", "s", Value.Text(""))
+        ("ToolTip", TIP, t.tip())
+        ("ItemIsMenu", "b", Value.Bool(false))
+        ("Menu", "o", Value.Text(MENU_PATH))
+    ]
+}
+
+fn menu_facts() -> Vec<(str, str, Value)> {
+    [("Version", "u", Value.Number(3)), ("TextDirection", "s", Value.Text("ltr")), ("Status", "s", Value.Text("normal")), ("IconThemePath", "as", Value.List([]))]
+}
+
+const FIRST_ACTION: u64 = 5
+
+/// The entries of the menu after its top, by number: three readings, a line and three actions.
+fn Tray.entry(t: Tray, id: u64) -> Option<Vec<(str, str, Value)>> {
+    if id == 0 { return .Some([("children-display", "s", Value.Text("submenu"))]) }
+    if id <= 3 && id <= t.lines.len() { return .Some([("label", "s", Value.Text(plain_label(t.lines[id - 1]))), ("enabled", "b", Value.Bool(false))]) }
+    match id {
+        4 => .Some([("type", "s", Value.Text("separator"))])
+        5 => .Some([("label", "s", Value.Text("Open TLIG Benchmark"))])
+        6 => .Some([("label", "s", Value.Text("Open popout"))])
+        7 => .Some([("label", "s", Value.Text("Quit"))])
+        _ => .None
+    }
+}
+
+/// An underline in a label would mark the next letter as its shortcut.
+fn plain_label(s: str) -> str { s.replace("_", "__") }
+
+fn Tray.node(t: Tray, id: u64, deep: bool) -> Value {
+    let children: Vec<Value> = []
+    if id == 0 && deep { for i in 1u64..8 { if t.entry(i) is .Some(_) { children.push(.Variant { sig: NODE.clone(), value: t.node(i, false) }) } } }
+    .Group([Value.Number(id), options(t.entry(id) ?? []), Value.List(children)])
+}
+
+/// Answers a call: the type and values of the answer, or nothing if there is no such thing.
+pub fn Tray.answer(t: Tray, m: Message, mut deed: TrayDeed) -> Option<(str, Vec<Value>)> {
+    let facts = if m.path == ITEM_PATH { t.facts() } else if m.path == MENU_PATH { menu_facts() } else { [] }
+    if m.interface == PROPERTIES {
+        if m.member == "GetAll" { return .Some(("a{sv}", [options(facts)])) }
+        if m.member != "Get" || m.body.len() < 2 { return .None }
+        let name = m.body[1].text()
+        for f in facts { if f.0 == name { return .Some(("v", [Value.Variant { sig: f.1.clone(), value: f.2.clone() }])) } }
+        return .None
+    }
+    if m.interface == "org.freedesktop.DBus.Peer" && m.member == "Ping" { return .Some(("", [])) }
+    if m.interface == "org.freedesktop.DBus.Introspectable" { return .Some(("s", [Value.Text(description(m.path))])) }
+    if m.path == ITEM_PATH {
+        match m.member {
+            "Activate" => deed = .Open
+            "SecondaryActivate" | "ContextMenu" | "Scroll" => {}
+            _ => return .None
+        }
+        return .Some(("", []))
+    }
+    if m.path != MENU_PATH { return .None }
+    let first = if m.body.is_empty() { 0 } else { m.body[0].number() }
+    match m.member {
+        "GetLayout" => if t.entry(first) is .Some(_) { .Some(("u$NODE", [Value.Number(t.version), t.node(first, m.body.len() < 2 || m.body[1].number() != 0)])) } else { .None }
+        "GetGroupProperties" => {
+            let ids: Vec<u64> = if m.body.is_empty() { [] } else { m.body[0].items().map { x => x.number() } }
+            if ids.is_empty() { for i in 0u64..8 { ids.push(i) } }
+            let out: Vec<Value> = []
+            for i in ids { if t.entry(i) is .Some(e) { out.push(.Group([Value.Number(i), options(e)])) } }
+            .Some(("a(ia{sv})", [Value.List(out)]))
+        }
+        "GetProperty" => {
+            if m.body.len() < 2 { return .None }
+            for e in t.entry(first) ?? [] { if e.0 == m.body[1].text() { return .Some(("v", [Value.Variant { sig: e.1.clone(), value: e.2.clone() }])) } }
+            .None
+        }
+        "Event" => { chosen(m.body, mut deed); .Some(("", [])) }
+        "EventGroup" => {
+            if !m.body.is_empty() { for e in m.body[0].items() { if e is .Group(parts) { chosen(parts, mut deed) } } }
+            .Some(("ai", [Value.List([])]))
+        }
+        "AboutToShow" => .Some(("b", [Value.Bool(false)]))
+        "AboutToShowGroup" => .Some(("aiai", [Value.List([]), Value.List([])]))
+        _ => .None
+    }
+}
+
+/// An event of the menu: the entry, what happened, more about it, and when.
+fn chosen(parts: Vec<Value>, mut deed: TrayDeed) {
+    if parts.len() < 2 || parts[1].text() != "clicked" { return }
+    match parts[0].number() { 5 => deed = .Open, 6 => deed = .Popout, 7 => deed = .Quit, _ => {} }
+}
+
+/// What is at a path, for tools that ask.
+fn description(path: str) -> str {
+    let head = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\"><node>"
+    if path == "/" { return "$head<node name=\"StatusNotifierItem\"/><node name=\"MenuBar\"/></node>" }
+    let (name, facts) = if path == ITEM_PATH { (ITEM, (Tray {}).facts()) } else if path == MENU_PATH { (DBUSMENU, menu_facts()) } else { return "$head</node>" }
+    let s = "$head<interface name=\"$name\">"
+    for f in facts { s.push("<property name=\"${f.0}\" type=\"${f.1}\" access=\"read\"/>") }
+    if path == ITEM_PATH {
+        for m in ["Activate", "SecondaryActivate", "ContextMenu"] { s.push("<method name=\"$m\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>") }
+        s.push("<method name=\"Scroll\"><arg name=\"delta\" type=\"i\" direction=\"in\"/><arg name=\"orientation\" type=\"s\" direction=\"in\"/></method><signal name=\"NewIcon\"/><signal name=\"NewToolTip\"/>")
+    } else {
+        s.push("<method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"$NODE\" direction=\"out\"/></method>")
+        s.push("<method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia{sv})\" direction=\"out\"/></method>")
+        s.push("<method name=\"GetProperty\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>")
+        s.push("<method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method>")
+        s.push("<method name=\"EventGroup\"><arg type=\"a(isvu)\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/></method>")
+        s.push("<method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method>")
+        s.push("<method name=\"AboutToShowGroup\"><arg type=\"ai\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/><arg type=\"ai\" direction=\"out\"/></method>")
+        s.push("<signal name=\"LayoutUpdated\"><arg type=\"u\"/><arg type=\"i\"/></signal><signal name=\"ItemsPropertiesUpdated\"><arg type=\"a(ia{sv})\"/><arg type=\"a(ias)\"/></signal>")
+    }
+    s.push("</interface></node>")
+    s
+}
+
+fn tray_now(s: Snapshot) -> Tray needs { Kernel } {
+    let disk = if Kernel.free_space("/") is .Some((free, total)) { "Disk ${bytes_text(free)} free of ${bytes_text(total)}" } else { "Disk —" }
+    Tray {
+        cpu: s.cpu.usage ?? 0.0
+        mem: s.mem.pct() ?? 0.0
+        lines: ["CPU ${if s.cpu.usage is .Some(x) { pct_text(x) } else { "—" }}", "Memory ${bytes_text(s.mem.used)} of ${bytes_text(s.mem.total)}", disk]
+    }
+}
+
+fn Bus.ask(mut b: Bus, destination: str, path: str, interface: str, member: str, sig: str, body: Vec<Value>) needs { BusHost } fails { CallError } {
+    let _ = b.call(Method { destination: destination.clone(), path: path.clone(), interface: interface.clone(), member: member.clone(), sig: sig.clone(), body: body.clone(), timeout_ms: .Some(10_000) }, .None)?
+}
+
+/// Tells whoever draws the icon that something changed.
+fn Bus.shout(mut b: Bus, path: str, interface: str, member: str, sig: str, body: Vec<Value>) needs { std.sys.Fs } fails { CallError } {
+    b.tell(Message { kind: .Signal, serial: 0, path: path.clone(), interface: interface.clone(), member: member.clone(), sig: sig.clone(), body: body.clone() })?
+}
+
+fn tray_run(mut b: Bus) needs { BusHost, Kernel } fails { Failure } {
+    let sampler = Sampler.open()
+    let _ = sampler.sample(true)
+    let t = tray_now(sampler.sample(true))
+    let pid = link_to("/proc/self") ?? "0"
+    let name = "$ITEM-$pid-1"
+    try {
+        b.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", [Value.Text(name.clone()), Value.Number(4)])?
+        b.watch("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$WATCHER'")?
+        b.ask(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", "s", [Value.Text(name.clone())])?
+    } catch { e => fail Failure { message: "No notification area was found: ${e.message()}" } }
+    let next = std.sys.Clock.now() + TRAY_MS * 1_000_000
+    try {
+        loop {
+            let at = std.sys.Clock.now()
+            if at >= next {
+                next = at + TRAY_MS * 1_000_000
+                let fresh = tray_now(sampler.sample(true))
+                fresh.version = t.version
+                let redraw = tray_icon(fresh.cpu, fresh.mem) != tray_icon(t.cpu, t.mem)
+                let retold = fresh.lines != t.lines
+                t = fresh
+                if redraw { b.shout(ITEM_PATH, ITEM, "NewIcon", "", [])? }
+                if retold {
+                    b.shout(ITEM_PATH, ITEM, "NewToolTip", "", [])?
+                    let items: Vec<Value> = []
+                    for i in 1u64..4 { items.push(.Group([Value.Number(i), options(t.entry(i) ?? [])])) }
+                    b.shout(MENU_PATH, DBUSMENU, "ItemsPropertiesUpdated", "a(ia{sv})a(ias)", [Value.List(items), Value.List([])])?
+                }
+            }
+            let .Some(m) = b.within((next - std.num.min(at, next)) / 1_000_000 + 1)? else { continue }
+            if m.kind is .Signal {
+                // The notification area started again, for example with the desktop's panel.
+                if m.member == "NameOwnerChanged" && m.body.len() == 3 && m.body[0].text() == WATCHER && !m.body[2].text().is_empty() {
+                    let _ = try b.ask(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", "s", [Value.Text(name.clone())])
+                }
+                continue
+            }
+            let deed = TrayDeed.Nothing
+            let reply = Message { kind: .Reply, serial: 0, reply_to: m.serial, destination: m.sender.clone() }
+            if t.answer(m, mut deed) is .Some((sig, body)) {
+                reply.sig = sig.clone()
+                reply.body = body.clone()
+            } else {
+                reply.kind = .Error
+                reply.error = "org.freedesktop.DBus.Error.UnknownMethod"
+                reply.sig = "s"
+                reply.body = [Value.Text("There is no ${m.member} here")]
+            }
+            b.tell(reply)?
+            match deed {
+                .Open => { let _ = launch_self([]) }
+                .Popout => { let _ = launch_self(["--popout"]) }
+                .Quit => return
+                .Nothing => {}
+            }
+        }
+    } catch { e => fail Failure { message: "The notification area is gone: ${e.message()}" } }
+}
+
+/// Shows the icon until it is told to quit. Does nothing if one is there already.
+pub fn tray_main(vars: Vars) needs { Whole, Wire } fails { Failure } {
+    let dir = vars.get("XDG_RUNTIME_DIR") ?? vars.cache()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let r = try std.sys.Fs.with_lock(join(dir, "tlig-benchmark-tray.lock"), .ExclusiveNonBlocking) {
+        let one = try session_bus(vars)
+        let trouble: Option<str> = match move one {
+            .Err(e) => .Some("No notification area was found: ${e.message}")
+            .Ok(b) => {
+                let ended = try tray_run(mut b)
+                b.close()
+                if ended is .Err(e) { .Some(e.message.clone()) } else { .None }
+            }
+        }
+        trouble
+    }
+    if r is .Ok(.Some(why)) { fail Failure { message: why.clone() } }
+}

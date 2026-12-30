@@ -1,0 +1,81 @@
+/// The sampling thread. The window, the recorder and the phone view all read what it publishes,
+/// so nothing is ever measured twice.
+namespace tlig
+
+/// An hour at one sample a second.
+pub const HISTORY: u64 = 3600
+
+/// What the threads share.
+pub struct Hub {
+    interval_ms: u64 = 1000,
+    include_self: bool = true,
+    stop: bool = false,
+    latest: Option<Snapshot> = .None,
+    /// Samples the window hasn't taken yet, without most of their processes.
+    fresh: Vec<Snapshot> = [],
+    recorder: Vec<Writer> = [],
+}
+
+
+/// Adds a sample as if it had just been measured.
+pub fn Hub.publish(mut h: Hub, move s: Snapshot) needs { std.sys.Fs } {
+    let slim = s.slim(12)
+    let failed = false
+    for w in mut h.recorder { let r = try w.push(slim); if r is .Err(_) { failed = true } }
+    // Disk full or folder removed: stop here so the part already saved stays good.
+    if failed { h.recorder = [] }
+    h.fresh.push(slim)
+    if h.fresh.len() > HISTORY { let _ = h.fresh.try_remove(0) }
+    h.latest = .Some(move s)
+}
+
+pub fn Hub.start_recording(mut h: Hub, folder: str) needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let w = try { Writer.create(folder, h.interval_ms)? } catch { e => fail Failure.io("Couldn't start recording", e) }
+    h.recorder = [w]
+}
+
+/// The name of the file, or nothing if nothing was being recorded.
+pub fn Hub.stop_recording(mut h: Hub) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    let list = std.mem.take(mut h.recorder)
+    if list.is_empty() { return .None }
+    let path = try { list[0].finish()? } catch { e => fail Failure.io("Couldn't finish the recording", e) }
+    .Some(path)
+}
+
+/// Seconds recorded and frames, while recording.
+pub fn Hub.recording(h: Hub) -> Option<(f64, u64)> {
+    if h.recorder.is_empty() { return .None }
+    .Some((h.recorder[0].seconds(), h.recorder[0].frames))
+}
+
+fn hub_stopped(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> bool { std.sync.Shared.with_mutex(hub, { mut h => h.stop }) }
+
+/// Sleeps in short steps so closing the window is instant.
+fn nap(hub: std.sync.Shared<std.sync.Mutex<Hub>>, ns: u64) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + ns
+    while !hub_stopped(hub) {
+        let at = std.sys.Clock.now()
+        if at >= end { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(end - at, 50000000)))
+    }
+}
+
+/// Measures until the hub says to stop.
+pub fn sampling(hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { Host } {
+    let sampler = Sampler.open()
+    // Two quick samples, so the first screen has rates instead of blanks.
+    let _ = sampler.sample(true)
+    nap(hub, 250000000)
+    while !hub_stopped(hub) {
+        let start = std.sys.Clock.now()
+        let own = std.sync.Shared.with_mutex(hub, { mut h => h.include_self })
+        let s = sampler.sample(own)
+        let every = std.sync.Shared.with_mutex(hub, { mut h =>
+            h.publish(s.clone())
+            h.interval_ms
+        })
+        let spent = std.sys.Clock.now() - start
+        let wait = std.num.max(std.num.min(every, 10000), 250) * 1000000
+        nap(hub, if wait > spent { wait - spent } else { 0 })
+    }
+}

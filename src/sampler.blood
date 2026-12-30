@@ -1,0 +1,314 @@
+/// Linux readings from `/proc` and `/sys`. Nothing here needs root.
+namespace tlig
+
+/// `0-3,8` becomes 0, 1, 2, 3 and 8.
+pub fn cpu_list(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in s.trim().split(",") {
+        if cut(part, "-") is .Some((a, b)) {
+            let .Some(from) = parse_number(a) else { continue }
+            let .Some(to) = parse_number(b) else { continue }
+            for c in from..std.num.min(to, from + 65535) + 1 { out.push(c) }
+        } else if parse_number(part) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Ticks { total: u64 = 0, idle: u64 = 0, kernel: u64 = 0 }
+
+pub fn parse_ticks(line: str) -> Option<Ticks> {
+    let v = numbers(line)
+    if v.len() < 7 { return .None }
+    let total: u64 = 0
+    // Guest time is already inside user time, so only the first eight count.
+    for i in 0..std.num.min(v.len(), 8) { total += v[i] }
+    .Some(Ticks { total, idle: v[3] + v[4], kernel: v[2] + v[5] + v[6] })
+}
+
+/// Percent in use, and percent in the kernel, between two readings.
+pub fn ticks_pct(a: Ticks, b: Ticks) -> Option<(f32, f32)> {
+    if b.total <= a.total { return .None }
+    let d = (b.total - a.total).to_f32()
+    let idle = gain(a.idle, b.idle).to_f32()
+    .Some((limit((d - idle) / d * 100.0, 0.0, 100.0), limit(gain(a.kernel, b.kernel).to_f32() / d * 100.0, 0.0, 100.0)))
+}
+
+@derive(Copy)
+struct DiskCounts { reads: u64, read: u64, ms: u64, writes: u64, written: u64, busy: u64 }
+
+pub struct Sampler {
+    generation: u64 = 0,
+    last: Option<u64> = .None,
+    cpu: Vec<Ticks> = [],
+    cpu_total: Ticks = Ticks {},
+    ctx: u64 = 0,
+    kinds: Vec<(CoreKind, u32)> = [],
+    disks: Map<str, DiskCounts> = Map.new(),
+    nets: Map<str, (u64, u64)> = Map.new(),
+    pages: Option<(u64, u64)> = .None,
+    procs: ProcSampler = ProcSampler {},
+    gpus: GpuSampler,
+    power: PowerSampler,
+}
+
+pub fn Sampler.open() -> Sampler needs { Host } {
+    Sampler { procs: ProcSampler.open(), gpus: GpuSampler.open(), power: PowerSampler.open() }
+}
+
+pub fn Sampler.sample(mut s: Sampler, include_self: bool) -> Snapshot needs { Host } {
+    let clock = std.sys.Clock.now()
+    let dt: Option<f32> = .None
+    if s.last is .Some(l) {
+        let d = (clock - l).to_f64() / 1000000000.0
+        if d > 0.01 { dt = .Some(d.to_f32()) }
+    }
+    s.last = .Some(clock)
+    s.generation += 1
+    let (cpu, total_ticks) = s.sample_cpu(dt)
+    let procs = s.procs.sample(dt, total_ticks)
+    let out = Snapshot { t: now(), generation: s.generation, cpu: move cpu }
+    out.mem = s.sample_mem(dt)
+    out.pressure = pressure()
+    out.disks = s.sample_disks(dt)
+    out.nets = s.sample_nets(dt)
+    for p in procs {
+        if !p.facts.kernel { out.cpu.processes += 1 }
+        out.cpu.threads += p.threads
+    }
+    let (temps, fans) = sensors()
+    out.temps = temps
+    out.fans = fans
+    out.gpus = s.gpus.sample(dt)
+    out.npus = s.gpus.sample_npus(dt)
+    out.power = s.power.sample(dt, out.gpus)
+    if !include_self {
+        let me = std.sys.Process.pid().to_i32()
+        procs.retain { p => p.pid != me }
+    }
+    out.procs = procs
+    out
+}
+
+fn Sampler.sample_cpu(mut s: Sampler, dt: Option<f32>) -> (Cpu, u64) needs { std.sys.Fs } {
+    let cpu = Cpu {}
+    let cores: Vec<(u64, Ticks)> = []
+    let delta: u64 = 0
+    for line in (read("/proc/stat") ?? "").lines() {
+        if line.starts_with("cpu ") {
+            let .Some(t) = parse_ticks(line) else { continue }
+            if dt is .Some(_) { if ticks_pct(s.cpu_total, t) is .Some((u, k)) {
+                cpu.usage = .Some(u)
+                cpu.kernel = .Some(k)
+            } }
+            delta = gain(s.cpu_total.total, t.total)
+            s.cpu_total = t
+        } else if after(line, "cpu") is .Some(rest) {
+            let .Some((number, ticks)) = cut(rest, " ") else { continue }
+            if parse_ticks(ticks) is .Some(t) { cores.push((parse_number(number) ?? 0, t)) }
+        } else if after(line, "ctxt ") is .Some(n) {
+            let n = parse_number(n) ?? 0
+            if dt is .Some(t) { cpu.ctx_per_s = .Some(gain(s.ctx, n).to_f32() / t) }
+            s.ctx = n
+        }
+    }
+    if s.kinds.len() != cores.len() { s.kinds = core_kinds(cores.map { c => c.0 }) }
+    // The list gets shorter or longer when a core is taken offline: start over then.
+    let comparable = s.cpu.len() == cores.len() && dt is .Some(_)
+    let sum: f32 = 0.0
+    let known: u64 = 0
+    for i in 0..cores.len() {
+        let (n, t) = cores[i]
+        let (usage, kernel): (f32, f32) = if comparable { ticks_pct(s.cpu[i], t) ?? (0.0, 0.0) } else { (0.0, 0.0) }
+        let mhz: Option<f32> = .None
+        if real_in("/sys/devices/system/cpu/cpu$n/cpufreq/scaling_cur_freq") is .Some(k) {
+            mhz = .Some(k / 1000.0)
+            sum += k / 1000.0
+            known += 1
+        }
+        cpu.cores.push(Core { usage, kernel, mhz, kind: s.kinds[i].0, node: s.kinds[i].1 })
+    }
+    s.cpu = cores.map { c => c.1 }
+    if known > 0 { cpu.mhz = .Some(sum / known.to_f32()) }
+    if real_in("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq") is .Some(k) { cpu.max_mhz = .Some(k / 1000.0) }
+    let load: Vec<f32> = []
+    for w in (read("/proc/loadavg") ?? "").split(" ") { if load.len() < 3 { if parse_real(w) is .Some(v) { load.push(v) } } }
+    if load.len() == 3 { cpu.load = .Some(load) }
+    cpu.uptime = parse_double((read("/proc/uptime") ?? "").split(" ")[0]) ?? 0.0
+    (cpu, delta)
+}
+
+fn kb(m: Map<str, u64>, key: str) -> u64 { m.get_cloned_str(key) ?? 0 }
+
+fn Sampler.sample_mem(mut s: Sampler, dt: Option<f32>) -> Memory needs { std.sys.Fs } {
+    let m: Map<str, u64> = Map.new()
+    for l in (read("/proc/meminfo") ?? "").lines() {
+        let .Some((k, v)) = cut(l, ":") else { continue }
+        let n = numbers(v)
+        if !n.is_empty() { m.insert(k, n[0] * 1024) }
+    }
+    let mem = Memory {
+        total: kb(m, "MemTotal"),
+        available: kb(m, "MemAvailable"),
+        used: gain(kb(m, "MemAvailable"), kb(m, "MemTotal")),
+        free: kb(m, "MemFree"),
+        cached: kb(m, "Cached") + kb(m, "SReclaimable"),
+        buffers: kb(m, "Buffers"),
+        dirty: kb(m, "Dirty"),
+        slab: kb(m, "Slab"),
+        anon: kb(m, "AnonPages"),
+        shared: kb(m, "Shmem"),
+        committed: kb(m, "Committed_AS"),
+        commit_limit: kb(m, "CommitLimit"),
+        swap_total: kb(m, "SwapTotal"),
+        swap_used: gain(kb(m, "SwapFree"), kb(m, "SwapTotal")),
+    }
+    let before = kb(m, "Zswapped")
+    let small = kb(m, "Zswap")
+    let has = before > 0
+    for d in names_in("/sys/block") {
+        if !d.starts_with("zram") { continue }
+        let v = numbers(read("/sys/block/$d/mm_stat") ?? "")
+        if v.len() > 2 {
+            before += v[0]
+            small += v[2]
+            has = true
+        }
+    }
+    if has { mem.compressed = .Some(Pair { a: before, b: small }) }
+    let vm = read("/proc/vmstat") ?? ""
+    if parse_number(value_of(vm, "pgpgin ") ?? "") is .Some(i) { if parse_number(value_of(vm, "pgpgout ") ?? "") is .Some(o) {
+        if s.pages is .Some((i0, o0)) { if dt is .Some(t) {
+            mem.page_in_bps = .Some(gain(i0, i).to_f32() * 1024.0 / t)
+            mem.page_out_bps = .Some(gain(o0, o).to_f32() * 1024.0 / t)
+        } }
+        s.pages = .Some((i, o))
+    } }
+    mem
+}
+
+fn Sampler.sample_disks(mut s: Sampler, dt: Option<f32>) -> Vec<Disk> needs { std.sys.Fs } {
+    let out: Vec<Disk> = []
+    for name in names_in("/sys/block") {
+        // Only real drives: dm, md, loop, zram and optical sit on top of those or aren't storage.
+        if name.starts_with("sr") || name.starts_with("loop") || !exists("/sys/block/$name/device") { continue }
+        let v = numbers(read("/sys/block/$name/stat") ?? "")
+        if v.len() < 11 || (number_in("/sys/block/$name/size") ?? 0) == 0 { continue }
+        let cur = DiskCounts { reads: v[0], read: v[2], ms: v[3] + v[7], writes: v[4], written: v[6], busy: v[9] }
+        let disk = Disk { name: name.clone(), read_total: cur.read * 512, write_total: cur.written * 512 }
+        if s.disks.get_cloned_str(name) is .Some(p) { if dt is .Some(t) {
+            disk.read_bps = .Some(gain(p.read, cur.read).to_f32() * 512.0 / t)
+            disk.write_bps = .Some(gain(p.written, cur.written).to_f32() * 512.0 / t)
+            disk.busy = .Some(limit(gain(p.busy, cur.busy).to_f32() / (t * 10.0), 0.0, 100.0))
+            let ops = (gain(p.reads, cur.reads) + gain(p.writes, cur.writes)).to_f32()
+            if ops > 0.0 { disk.response_ms = .Some(gain(p.ms, cur.ms).to_f32() / ops) }
+        } }
+        s.disks.insert(name.clone(), cur)
+        out.push(disk)
+    }
+    out
+}
+
+fn Sampler.sample_nets(mut s: Sampler, dt: Option<f32>) -> Vec<Net> needs { std.sys.Fs } {
+    let out: Vec<Net> = []
+    for line in (read("/proc/net/dev") ?? "").lines() {
+        // The two heading lines have no colon.
+        let .Some((name, rest)) = cut(line, ":") else { continue }
+        let name = name.trim()
+        let v = numbers(rest)
+        if name == "lo" || v.len() < 9 { continue }
+        let n = Net { name: name.clone(), physical: exists("/sys/class/net/$name/device"), rx_total: v[0], tx_total: v[8] }
+        if s.nets.get_cloned_str(name) is .Some((rx, tx)) { if dt is .Some(t) {
+            n.rx_bps = .Some(gain(rx, v[0]).to_f32() / t)
+            n.tx_bps = .Some(gain(tx, v[8]).to_f32() / t)
+        } }
+        s.nets.insert(name.clone(), (v[0], v[8]))
+        out.push(n)
+    }
+    out.sort_by { a, b => if a.physical != b.physical { if a.physical { .Less } else { .Greater } } else { std.text.cmp(a.name, b.name) } }
+    out
+}
+
+/// Whether each core is a fast or an efficient one, and which memory node it is on.
+fn core_kinds(cpus: Vec<u64>) -> Vec<(CoreKind, u32)> needs { std.sys.Fs } {
+    let fast = cpu_list(read("/sys/devices/cpu_core/cpus") ?? "")
+    let small = cpu_list(read("/sys/devices/cpu_atom/cpus") ?? "")
+    let nodes: Map<u64, u32> = Map.new()
+    for d in names_in("/sys/devices/system/node") {
+        let .Some(n) = parse_number(after(d, "node") ?? "") else { continue }
+        for c in cpu_list(read("/sys/devices/system/node/$d/cpulist") ?? "") { nodes.insert(c, n.to_u32()) }
+    }
+    // ARM, and AMD chips with two kinds of core, describe cores by relative capacity instead.
+    let capacity: Vec<Option<f32>> = []
+    let most: Option<f32> = .None
+    let least: Option<f32> = .None
+    for c in cpus {
+        let v = real_in("/sys/devices/system/cpu/cpu$c/cpu_capacity")
+        capacity.push(v)
+        most = larger(most, v)
+        if v is .Some(x) { least = .Some(std.num.min(x, least ?? x)) }
+    }
+    let mixed = (least ?? 0.0) < (most ?? 0.0) * 0.8
+    let out: Vec<(CoreKind, u32)> = []
+    for i in 0..cpus.len() {
+        let c = cpus[i]
+        let kind: CoreKind = .Standard
+        if small.contains(c) { kind = .Efficiency }
+        else if fast.contains(c) && !small.is_empty() { kind = .Performance }
+        else if capacity[i] is .Some(v) { if mixed { kind = if v >= (most ?? 0.0) * 0.8 { .Performance } else { .Efficiency } } }
+        out.push((kind, nodes.get_cloned(c) ?? 0))
+    }
+    out
+}
+
+fn pressure() -> Option<Pressure> needs { std.sys.Fs } {
+    let p = Pressure {}
+    for kind in ["cpu", "memory", "io"] {
+        let .Some((_, rest)) = cut(read("/proc/pressure/$kind") ?? "", "avg10=") else { return .None }
+        let .Some(v) = parse_real(rest.split(" ")[0]) else { return .None }
+        match kind { "cpu" => { p.cpu = v }, "memory" => { p.memory = v }, _ => { p.io = v } }
+    }
+    .Some(p)
+}
+
+fn sensors() -> (Vec<Temp>, Vec<Fan>) needs { std.sys.Fs } {
+    let temps: Vec<Temp> = []
+    let fans: Vec<Fan> = []
+    for h in names_in("/sys/class/hwmon") {
+        let dir = "/sys/class/hwmon/$h"
+        let chip = line_of("$dir/name") ?? ""
+        let is_cpu = ["k10temp", "zenpower", "coretemp", "cpu_thermal", "cputhermal", "scpi_sensors"].any { c => c == chip }
+        for f in names_in(dir) {
+            if !f.ends_with("_input") { continue }
+            let base = f[0..f.len - 6].clone()
+            let label = line_of("$dir/${base}_label")
+            let .Some(raw) = real_in("$dir/$f") else { continue }
+            if base.starts_with("temp") {
+                let c = raw / 1000.0
+                // Drivers report nonsense for sensors that aren't connected; that is no measurement.
+                if c <= -40.0 || c >= 200.0 || c == 0.0 { continue }
+                let critical: Option<f32> = .None
+                if real_in("$dir/${base}_crit") is .Some(v) { if v > 30000.0 && v < 200000.0 { critical = .Some(v / 1000.0) } }
+                temps.push(Temp {
+                    chip: chip.clone(),
+                    label: label ?? (if base == "temp1" { chip.clone() } else { "$chip ${base[4..base.len]}" }),
+                    celsius: c,
+                    critical,
+                    cpu: is_cpu,
+                })
+            } else if base.starts_with("fan") {
+                fans.push(Fan { label: label ?? "$chip $base", rpm: raw })
+            }
+        }
+    }
+    if !temps.any({ t => t.cpu }) {
+        for z in names_in("/sys/class/thermal") {
+            if !z.starts_with("thermal_zone") { continue }
+            let kind = line_of("/sys/class/thermal/$z/type") ?? ""
+            if !kind.contains("cpu") && kind != "x86_pkg_temp" && kind != "soc-thermal" { continue }
+            let .Some(v) = real_in("/sys/class/thermal/$z/temp") else { continue }
+            if v > 0.0 && v < 200000.0 { temps.push(Temp { chip: "thermal", label: kind, celsius: v / 1000.0, cpu: true }) }
+        }
+    }
+    (temps, fans)
+}

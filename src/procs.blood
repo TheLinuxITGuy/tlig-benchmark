@@ -1,0 +1,350 @@
+/// Processes, and safe ways to act on them.
+namespace tlig
+
+struct Known {
+    start: u64,
+    facts: ProcFacts = ProcFacts {},
+    settled: bool = false,
+    ticks: u64 = 0,
+    io: Option<(u64, u64)> = .None,
+    gpu_ns: Option<u64> = .None,
+    /// Files that are open on a graphics card.
+    drm: Vec<str> = [],
+    fds_readable: bool = false,
+    net: u64 = 0,
+}
+
+pub struct ProcSampler {
+    known: Map<i32, Known> = Map.new(),
+    users: Map<u32, str> = Map.new(),
+    sockets: Map<u32, u64> = Map.new(),
+    owners: Map<u32, i32> = Map.new(),
+    scanned: Option<u64> = .None,
+    net_ok: bool = false,
+    page: u64 = 4096,
+}
+
+pub fn ProcSampler.open() -> ProcSampler needs { std.sys.Fs } {
+    let pages = numbers(value_of(read("/proc/self/smaps") ?? "", "KernelPageSize:") ?? "")
+    ProcSampler { page: if pages.is_empty() { 4096 } else { pages[0] * 1024 } }
+}
+
+/// Linux reports times in hundredths of a second and memory in pages.
+const TICKS_PER_SECOND: f64 = 100.0
+
+pub fn user_name(uid: u32) -> str needs { std.sys.Fs, std.sys.Process } {
+    if named_in(read("/etc/passwd") ?? "", uid) is .Some(n) { return n }
+    // Users of a network or a home service are not in that file.
+    named_in(capture(["getent", "passwd", "$uid"]) ?? "", uid) ?? "$uid"
+}
+
+fn named_in(passwd: str, uid: u32) -> Option<str> {
+    for l in passwd.lines() {
+        let f = l.split(":")
+        if f.len() > 2 && f[2] == "$uid" { return .Some(f[0].clone()) }
+    }
+    .None
+}
+
+pub struct Stat {
+    name: str,
+    state: str,
+    ppid: i32,
+    flags: u64,
+    faults: u64,
+    ticks: u64,
+    nice: i32,
+    threads: u32,
+    start: u64,
+    rss_pages: u64,
+}
+
+fn field(f: Vec<str>, i: u64) -> u64 { parse_number(f[i]) ?? 0 }
+
+/// A line of `/proc/PID/stat`. The name sits in brackets and may itself contain spaces and
+/// brackets.
+pub fn parse_stat(s: str) -> Option<Stat> {
+    let open = try { s.find("(")? } catch { NotFound {} => return .None }
+    let close = try { s.rfind(")")? } catch { NotFound {} => return .None }
+    if close + 2 > s.len || open > close { return .None }
+    let rest = s[close + 2..s.len].clone()
+    let f = rest.split(" ")
+    if f.len() < 22 { return .None }
+    .Some(Stat {
+        name: s[open + 1..close].clone(),
+        state: f[0].clone(),
+        ppid: field(f, 1).to_i32(),
+        flags: field(f, 6),
+        faults: field(f, 7) + field(f, 9),
+        ticks: field(f, 11) + field(f, 12),
+        nice: (parse_real(f[16]) ?? 0.0).to_i32(),
+        threads: field(f, 17).to_u32(),
+        start: field(f, 19),
+        rss_pages: field(f, 21),
+    })
+}
+
+pub fn proc_stat(pid: i32) -> Option<Stat> needs { std.sys.Fs } {
+    let .Some(s) = read("/proc/$pid/stat") else { return .None }
+    parse_stat(s)
+}
+
+/// Desktops put each app they start in its own systemd scope under `app.slice`.
+pub fn app_scope(cgroup: str) -> Option<str> {
+    let .Some(path) = value_of(cgroup, "0::") else { return .None }
+    let .Some((_, rest)) = cut(path, "/app.slice/") else { return .None }
+    for p in rest.split("/") {
+        if p.ends_with(".scope") || (p.starts_with("app-") && p.ends_with(".service")) {
+            return if p.starts_with("app-") && !p.contains("autostart") { .Some(p.clone()) } else { .None }
+        }
+    }
+    .None
+}
+
+fn facts_of(pid: i32, st: Stat, mut users: Map<u32, str>) -> ProcFacts needs { std.sys.Fs, std.sys.Process } {
+    let uid = 0u32
+    if value_of(read("/proc/$pid/status") ?? "", "Uid:") is .Some(ids) {
+        // Real, effective, saved and file system user.
+        let n = numbers(ids)
+        if n.len() > 1 { uid = n[1].to_u32() }
+    }
+    if !users.contains(uid) { users.insert(uid, user_name(uid)) }
+    let args = (read("/proc/$pid/cmdline") ?? "").split("\0").filter { a => !a.is_empty() }
+    let name = st.name.clone()
+    // The kernel cuts names at 15 characters; the command line has the rest.
+    if name.len >= 15 && !args.is_empty() {
+        let full = last_part(args[0])
+        if full.starts_with(name) { name = full.split(" ")[0].clone() }
+    }
+    ProcFacts {
+        name,
+        cmdline: std.text.join(args, " "),
+        exe: link_to("/proc/$pid/exe") ?? "",
+        user: users.get_cloned(uid) ?? "$uid",
+        uid,
+        // PF_KTHREAD
+        kernel: st.flags & 0x0020_0000 != 0,
+        app: app_scope(read("/proc/$pid/cgroup") ?? ""),
+    }
+}
+
+/// Which files of a process are sockets, and which are open on a graphics card.
+fn scan_files(pid: i32, mut k: Known, mut owners: Map<u32, i32>) needs { std.sys.Fs } {
+    k.drm.clear()
+    let list = try { std.sys.Fs.list("/proc/$pid/fd")? } catch {
+        std.sys.IoError { .. } => { k.fds_readable = false; return }
+    }
+    k.fds_readable = true
+    for f in list {
+        let .Some(to) = link_to("/proc/$pid/fd/${f.name}") else { continue }
+        if socket_number(to) is .Some(i) { owners.insert(i.to_u32(), pid) }
+        else if to.starts_with("/dev/dri/") { k.drm.push(f.name.clone()) }
+    }
+}
+
+/// `socket:[123]` becomes 123.
+pub fn socket_number(link: str) -> Option<u64> {
+    if link.starts_with("socket:[") && link.ends_with("]") { parse_number(link[8..link.len - 1]) } else { .None }
+}
+
+/// Engine time from the kernel's `fdinfo`. One client of a graphics card can be open through
+/// several files, so clients are counted once.
+fn gpu_ns(pid: i32, fds: Vec<str>) -> Option<u64> needs { std.sys.Fs } {
+    let clients: Map<str, u64> = Map.new()
+    for fd in fds {
+        let .Some(s) = read("/proc/$pid/fdinfo/$fd") else { continue }
+        if engine_ns(s) is .Some((id, ns)) { clients.insert(id, ns) }
+    }
+    if clients.is_empty() { return .None }
+    let all: u64 = 0
+    for ns in clients.values() { all += ns }
+    .Some(all)
+}
+
+pub fn engine_ns(fdinfo: str) -> Option<(str, u64)> {
+    let id = ""
+    let ns: u64 = 0
+    let any = false
+    for l in fdinfo.lines() {
+        if after(l, "drm-client-id:") is .Some(v) { id = v.trim(); continue }
+        if !l.starts_with("drm-engine-") || l.starts_with("drm-engine-capacity") { continue }
+        let .Some((_, v)) = cut(l, ":") else { continue }
+        let words = numbers(v)
+        if !words.is_empty() { any = true; ns += words[0] }
+    }
+    if any { .Some((id, ns)) } else { .None }
+}
+
+pub fn ProcSampler.sample(mut s: ProcSampler, dt: Option<f32>, total_ticks: u64) -> Vec<Proc> needs { Host } {
+    let clock = std.sys.Clock.now()
+    let scan = if s.scanned is .Some(at) { clock - at > 3_000_000_000 } else { true }
+    if scan {
+        s.scanned = .Some(clock)
+        s.owners.clear()
+    }
+    let out: Vec<Proc> = []
+    let before = std.mem.take(mut s.known)
+    let list = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => return out }
+    for e in list {
+        let .Some(number) = parse_number(e.name) else { continue }
+        let pid = number.to_i32()
+        let .Some(st) = proc_stat(pid) else { continue }
+        let k = before.remove(pid) ?? Known { start: st.start + 1 }
+        let fresh = k.start != st.start
+        if fresh { k = Known { start: st.start, ticks: st.ticks } }
+        if !k.settled {
+            // Read twice: a new process often changes its name and group right after starting.
+            k.facts = facts_of(pid, st, mut s.users)
+            k.settled = !fresh
+        }
+        if (scan || fresh) && !k.facts.kernel { scan_files(pid, mut k, mut s.owners) }
+        let p = Proc {
+            pid,
+            ppid: st.ppid,
+            start: st.start,
+            facts: k.facts.clone(),
+            state: st.state.clone(),
+            mem: st.rss_pages * s.page,
+            threads: st.threads,
+            nice: st.nice,
+            cpu_time: st.ticks.to_f64() / TICKS_PER_SECOND,
+            faults: st.faults,
+        }
+        if dt is .Some(_) && total_ticks > 0 {
+            p.cpu = limit(gain(k.ticks, st.ticks).to_f32() / total_ticks.to_f32() * 100.0, 0.0, 100.0)
+        }
+        k.ticks = st.ticks
+        if !k.facts.kernel {
+            if read("/proc/$pid/io") is .Some(io) {
+                let r = parse_number(value_of(io, "read_bytes:") ?? "") ?? 0
+                let w = parse_number(value_of(io, "write_bytes:") ?? "") ?? 0
+                p.read_bps = .Pending
+                p.write_bps = .Pending
+                if k.io is .Some((r0, w0)) { if dt is .Some(t) {
+                    p.read_bps = .Ok(gain(r0, r).to_f32() / t)
+                    p.write_bps = .Ok(gain(w0, w).to_f32() / t)
+                } }
+                k.io = .Some((r, w))
+            } else {
+                p.read_bps = .Denied("/proc/$pid/io")
+                p.write_bps = .Denied("/proc/$pid/io")
+            }
+            if k.fds_readable {
+                let ns = gpu_ns(pid, k.drm)
+                if ns is .Some(b) {
+                    p.gpu = .Pending
+                    if k.gpu_ns is .Some(a) { if dt is .Some(t) {
+                        p.gpu = .Ok(limit(gain(a, b).to_f32() / (t * 1000000000.0) * 100.0, 0.0, 100.0))
+                    } }
+                }
+                k.gpu_ns = ns
+            } else { p.gpu = .Denied("/proc/$pid/fdinfo") }
+            k.net = 0
+        }
+        s.known.insert(pid, k)
+        out.push(p)
+    }
+    s.sample_net(mut out, dt)
+    out
+}
+
+/// Charges each TCP connection's traffic to the process that owns it.
+fn ProcSampler.sample_net(mut s: ProcSampler, mut procs: Vec<Proc>, dt: Option<f32>) needs { Kernel } {
+    let socks: Vec<(u32, u64)> = []
+    if !Kernel.tcp_bytes(mut socks) { s.net_ok = false; return }
+    let first = !s.net_ok
+    s.net_ok = true
+    let now: Map<u32, u64> = Map.with_capacity(socks.len())
+    let gained: Map<i32, u64> = Map.new()
+    for (inode, total) in socks {
+        let .Some(pid) = s.owners.get_cloned(inode) else { continue }
+        // A connection seen for the first time has no earlier total to compare with.
+        let more = gain(s.sockets.get_cloned(inode) ?? total, total)
+        gained.insert(pid, (gained.get_cloned(pid) ?? 0) + more)
+        now.insert(inode, total)
+    }
+    s.sockets = now
+    for p in mut procs {
+        if p.facts.kernel { continue }
+        let readable = if s.known.get_view(p.pid) is .Some(k) { k.fds_readable } else { continue }
+        p.net_bps = .Pending
+        if !readable { p.net_bps = .Denied("/proc/${p.pid}/fd") }
+        else if dt is .Some(t) { if !first { p.net_bps = .Ok((gained.get_cloned(p.pid) ?? 0).to_f32() / t) } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Acting on a process
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Action { End, Kill, Suspend, Resume }
+
+fn refused(what: str, e: std.os.Errno) -> Failure {
+    if e.code == std.os.EPERM || e.code == std.os.EACCES { return Failure { message: "$what: permission denied. This process belongs to another user." } }
+    if e.code == std.os.ESRCH { return gone() }
+    Failure { message: "$what: ${e.message()}" }
+}
+
+fn gone() -> Failure { Failure { message: "The process has already ended." } }
+
+fn same(id: ProcId) -> bool needs { std.sys.Fs } {
+    if proc_stat(id.pid) is .Some(st) { st.start == id.start } else { false }
+}
+
+/// Signals exactly this process. It is pinned first, then its start time is checked, so a number
+/// that is used again can never be hit by mistake.
+pub fn act(id: ProcId, action: Action) needs { Host } fails { Failure } {
+    let signal = match action { .End => 15, .Kill => 9, .Suspend => 19, .Resume => 18 }
+    let pin = try { Kernel.pin(id.pid)? } catch { e => fail refused("Couldn't open the process", e) }
+    defer Kernel.unpin(pin)
+    if !same(id) { fail gone() }
+    try { Kernel.signal(pin, signal)? } catch { e => fail refused("Couldn't signal the process", e) }
+}
+
+pub fn set_nice(id: ProcId, nice: i32) needs { Host } fails { Failure } {
+    if !same(id) { fail gone() }
+    try { Kernel.set_priority(id.pid, nice)? } catch { e => {
+        if e.code == std.os.EPERM || e.code == std.os.EACCES { fail Failure { message: "Raising priority needs administrator rights." } }
+        fail refused("Couldn't change the priority", e)
+    } }
+}
+
+pub fn affinity(pid: i32) -> Vec<u64> needs { std.sys.Fs } {
+    cpu_list(value_of(read("/proc/$pid/status") ?? "", "Cpus_allowed_list:") ?? "")
+}
+
+pub fn set_affinity(id: ProcId, cpus: Vec<u64>) needs { Host } fails { Failure } {
+    if !same(id) { fail gone() }
+    if cpus.is_empty() { fail Failure { message: "Pick at least one processor." } }
+    // Every thread has its own mask.
+    let any = false
+    let last = std.os.Errno { code: std.os.ESRCH }
+    for t in names_in("/proc/${id.pid}/task") {
+        let .Some(tid) = parse_number(t) else { continue }
+        try { Kernel.set_affinity(tid.to_i32(), cpus)?; any = true } catch { e => { last = e } }
+    }
+    if !any { fail refused("Couldn't change the processors", last) }
+}
+
+pub struct OpenFile { path: str, mode: str, pos: u64 }
+
+/// Files this process has open right now.
+pub fn open_files(pid: i32) -> Vec<OpenFile> needs { std.sys.Fs } fails { Failure } {
+    let list = try { std.sys.Fs.list("/proc/$pid/fd")? } catch { e => fail Failure { message: match e.kind {
+        .Denied => "This process belongs to another user, so Linux hides its files."
+        .NotPermitted => "This process belongs to another user, so Linux hides its files."
+        _ => "The process has ended."
+    } } }
+    let out: Vec<OpenFile> = []
+    for f in list {
+        let .Some(path) = link_to("/proc/$pid/fd/${f.name}") else { continue }
+        if !path.starts_with("/") || path.starts_with("/dev/") || path.starts_with("/memfd:") || path.starts_with("/proc/") { continue }
+        let info = read("/proc/$pid/fdinfo/${f.name}") ?? ""
+        let flags = parse_base(value_of(info, "flags:") ?? "", 8) ?? 0
+        let modes: [str; 4] = ["read", "write", "read + write", "?"]
+        out.push(OpenFile { path, mode: modes[flags % 4].clone(), pos: parse_number(value_of(info, "pos:") ?? "") ?? 0 })
+    }
+    out.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    out
+}

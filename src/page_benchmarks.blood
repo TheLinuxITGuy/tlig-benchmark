@@ -1,0 +1,181 @@
+/// The Benchmarks page.
+namespace tlig
+
+fn measured_text(v: Option<f64>, unit: str) -> str {
+    let .Some(x) = v else { return "—" }
+    if x >= 1000.0 { "${thousands(x.to_u64())} $unit" } else { "${fixed(x, if x >= 10.0 { 1 } else { 2 })} $unit" }
+}
+
+fn points(v: Option<f64>) -> str { if v is .Some(x) { thousands(x.to_u64()) } else { "—" } }
+
+fn benchmarks_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let running = a.benching is .Some(_)
+    let narrow = r.w < 860.0
+    card(mut v, a, "run", r.w) { mut v =>
+        beside_or_below(mut v, "parts", narrow, { mut v =>
+            for g in GROUPS { if g is .CpuSingle | .CpuMulti | .Memory { check(mut v, a, g.name(), a.t(g.name()), a.parts.contains(g), !running, .Part(g)) } }
+        }, { mut v =>
+            for g in GROUPS { if g is .Disk | .Gpu { check(mut v, a, g.name(), a.t(g.name()), a.parts.contains(g), !running, .Part(g)) } }
+            gap(mut v, "gap", 4.0)
+            if running { button_with(mut v, a, I_STOP, "Cancel", .StopBench) } else {
+                press(mut v, a, "run", Btn { icon: I_PLAY, label: a.t("Run benchmarks"), enabled: !a.parts.is_empty(), ink: .Some(p.bg), fill: .Some(p.accent) }, .RunBench)
+            }
+        })
+        if a.parts.contains(.Disk) {
+            beside_or_below(mut v, "disk", narrow, { mut v =>
+                words(mut v, "name", a.t("Disk to test"), 13.5, p.dim)
+                if running { words(mut v, "folder", a.bench_folder, 14.5, p.text) } else {
+                    typing(mut v, a, "folder", a.t("Disk to test"), a.bench_folder, 300.0, { move s => .BenchFolder(move s) })
+                    icon_button(mut v, a, I_FOLDER_OPEN, "Choose a folder on the disk to test", .Start(.Pick { purpose: .BenchFolder }))
+                }
+            }, { mut v =>
+                words(mut v, "note", "Writes a 1 GB file there and deletes it afterwards.", 13.5, p.dim)
+            })
+        }
+        if a.benching is .Some(b) {
+            let shown = "${b.done} of ${b.total}"
+            meter(mut v, a, "Progress", .Some(b.done.to_f32() / std.num.max(b.total, 1).to_f32() * 100.0), shown, p.accent, r.w - 26.0, 14.0, false)
+            beside(mut v, "now") { mut v =>
+                words(mut v, "what", b.now, 14.5, p.text)
+                num(mut v, "count", shown, 13.5, p.dim)
+            }
+        } else {
+            words(mut v, "advice", "Takes about a minute. For fair results, close other apps and plug in the charger.", 13.5, p.dim)
+            let profile = a.latest.power.profile ?? ""
+            if profile.contains("saver") || profile == "low-power" || profile == "quiet" { words(mut v, "saving", "Power saving is on, so results will be lower than this computer can reach.", 13.5, p.warn) }
+        }
+    }
+    if a.benching is .Some(b) {
+        let partial = Report { results: b.results.clone() }
+        scrolling(mut v, "partial", 8.0) { mut v => results(mut v, a, partial, .None, r.w) }
+        return
+    }
+    if a.results.is_empty() {
+        wrapped(mut v, "none", "No results yet. Every test scores 1,000 points on a 2022 laptop processor with eight cores; higher is faster.", 14.0, p.dim)
+        return
+    }
+    let at = std.num.min(a.shown, a.results.len() - 1)
+    let now = a.results[at].clone()
+    let other: Option<Report> = .None
+    if a.compare is .Some(c) { if c < a.results.len() && c != at { other = .Some(a.results[c].clone()) } }
+    let (all, others): (Vec<MenuItem>, Vec<MenuItem>) = ([], [option_of("—", other is .None, .CompareWith(.None))])
+    for i in 0..a.results.len() {
+        let name = report_name(a, a.results[i])
+        all.push(option_of(name, i == at, .ShowResult(i)))
+        if i != at { others.push(option_of(name, a.compare == .Some(i), .CompareWith(.Some(i)))) }
+    }
+    beside_or_below(mut v, "choose", narrow, { mut v =>
+        combo(mut v, a, "Result", 240.0, report_name(a, now), all)
+    }, { mut v =>
+        words(mut v, "with", a.t("Compare with"), 13.5, p.dim)
+        combo(mut v, a, "Compare with", 240.0, if other is .Some(o) { report_name(a, o) } else { "—" }, others)
+        menu_button(mut v, a, "Export", I_EXPORT, a.t("Export"), Menu { x: 0.0, y: 0.0, items: [
+            item("CSV…", .Start(.SaveAs { name: "tlig-benchmark.csv", text: now.csv() })),
+            item("JSON…", .Start(.SaveAs { name: "tlig-benchmark.json", text: std.json.encode(now) })),
+            item(a.t("Copy as text"), .Copy(report_text(now))),
+        ] })
+        icon_button(mut v, a, I_TRASH, "Delete this result", .Ask(Question { title: "Delete this result?", body: "You can't undo this.", button: "Delete", does: [.DeleteResult(at)] }))
+    })
+    scrolling(mut v, "results", 8.0) { mut v =>
+        results(mut v, a, now, other, r.w)
+        let about: Vec<str> = []
+        for x in [now.cpu.clone(), now.gpu.clone(), now.conditions.clone(), "version ${now.version}"] { if !x.is_empty() { about.push(x.clone()) } }
+        wrapped(mut v, "about", std.text.join(about, "   ·   "), 13.0, p.dim)
+    }
+}
+
+fn report_name(a: State, r: Report) -> str { "${datetime(r.when, a.zone)}   ${if r.total() is .Some(t) { thousands(t.to_u64()) } else { "partial" }}" }
+
+/// A result to paste somewhere.
+pub fn report_text(r: Report) -> str {
+    let s = "TLIG Benchmark ${r.version}\n${r.cpu}\n${r.gpu}\n${r.conditions}\n\n"
+    if r.total() is .Some(t) { s = "${s}Total score: ${thousands(t.to_u64())}\n" }
+    for g in GROUPS {
+        let .Some(x) = r.group_score(g) else { continue }
+        s = "$s\n${g.name()}: ${thousands(x.to_u64())}\n"
+        for m in r.results {
+            let .Some(t) = find_test(m.id) else { continue }
+            if t.group == g { s = "$s  ${t.name}: ${measured_text(m.value, t.unit)}\n" }
+        }
+    }
+    s
+}
+
+/// How much a result changed.
+fn delta(mut v: ui.View<Msg>, a: State, key: str, now: Option<f64>, was: Option<f64>) {
+    let .Some(x) = now else { return }
+    let .Some(y) = was else { return }
+    let d = (x / y - 1.0) * 100.0
+    // Under 2% is the difference between two runs of the same machine.
+    let c = if std.f64.abs(d) < 2.0 { a.palette.dim } else if d > 0.0 { a.palette.good } else { a.palette.bad }
+    num(mut v, key, "${if d >= 0.0 { "+" } else { "" }}${fixed(d, 1)}%", 13.0, c)
+}
+
+fn results(mut v: ui.View<Msg>, a: State, r: Report, other: Option<Report>, w: f32) {
+    let p = a.palette
+    let old_total: Option<f64> = if other is .Some(o) { o.total() } else { .None }
+    if r.total() is .Some(t) {
+        tinted(mut v, a, "total", w, p.accent) { mut v =>
+            v.row("row", ui.Box { h: px(44.0), gap: 8.0, align: .Center }) { mut v =>
+                title(mut v, a, "name", a.t("Total score"), 20.0)
+                title(mut v, a, "score", thousands(t.to_u64()), 38.0)
+                delta(mut v, a, "delta", .Some(t), old_total)
+            }
+        }
+    }
+    let n = if w > 780.0 { 2u64 } else { 1 }
+    let cw = (w - 10.0 * (n - 1).to_f32()) / n.to_f32()
+    let groups: Vec<Group> = []
+    for g in GROUPS { if r.results.any({ m => in_group(m, g) }) { groups.push(g) } }
+    let i = 0u64
+    while i < groups.len() {
+        v.row_at("groups", i, ui.Box { gap: 10.0 }) { mut v =>
+            for k in i..std.num.min(i + n, groups.len()) { group_card(mut v, a, r, other, groups[k], cw) }
+        }
+        i += n
+    }
+}
+
+fn in_group(m: Measurement, g: Group) -> bool { if find_test(m.id) is .Some(t) { t.group == g } else { false } }
+
+fn group_card(mut v: ui.View<Msg>, a: State, r: Report, other: Option<Report>, g: Group, w: f32) {
+    let p = a.palette
+    let c = match g { .CpuSingle | .CpuMulti => p.cpu, .Memory => p.mem, .Disk => p.disk, .Gpu => p.gpu }
+    let inner = w - 26.0
+    card(mut v, a, g.name(), w) { mut v =>
+        beside(mut v, "head") { mut v =>
+            title(mut v, a, "name", a.t(g.name()), 17.0)
+            v.space()
+            let was: Option<f64> = if other is .Some(o) { o.group_score(g) } else { .None }
+            delta(mut v, a, "delta", r.group_score(g), was)
+            title(mut v, a, "score", points(r.group_score(g)), 20.0)
+        }
+        for m in r.results {
+            let .Some(t) = find_test(m.id) else { continue }
+            if t.group != g { continue }
+            v.row("${m.id}-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                words(mut v, "name", t.name, 14.0, p.text)
+                v.space()
+                let was: Option<f64> = .None
+                if other is .Some(o) { for x in o.results { if x.id == m.id { was = x.score() } } }
+                delta(mut v, a, "delta", m.score(), was)
+                if m.spread > 10.0 {
+                    v.row("spread", ui.Box { w: .Hug }) { mut v => words(mut v, "text", "±${fixed(m.spread, 0)}%", 12.5, p.warn) }
+                    tip(mut v, a, "The rounds differed a lot. Something else was probably using the computer.")
+                }
+                v.row("value", ui.Box { w: .Hug }) { mut v => num(mut v, "text", measured_text(m.value, t.unit), 13.5, c) }
+                tip(mut v, a, "Rounds varied by ±${fixed(m.spread, 1)}%")
+            }
+            if !m.note.is_empty() { wrapped(mut v, "${m.id}-note", m.note, 13.0, p.warn) }
+            // The line marks 1,000 points; the bar ends at 3,000.
+            let s = (m.score() ?? 0.0).to_f32()
+            v.stack("${m.id}-bar", ui.Box { w: px(inner), h: px(11.0) }) { mut v =>
+                draw_box(mut v, 0.0, 2.0, inner, 7.0, mix(p.card, c, 0.15), 3.0)
+                draw_box(mut v, 0.0, 2.0, inner * std.f32.min(s / 3000.0, 1.0), 7.0, c, 3.0)
+                draw_box(mut v, inner / 3.0, 0.0, 1.5, 11.0, p.text, 0.0)
+            }
+            tip(mut v, a, "${fixed(s.to_f64(), 0)} points")
+        }
+    }
+}

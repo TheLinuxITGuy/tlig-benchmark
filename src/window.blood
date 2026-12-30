@@ -1,0 +1,440 @@
+/// The window and what goes on behind it. The window's own thread never waits for anything:
+/// whatever takes a while runs on another thread and leaves its result in a list.
+namespace tlig
+
+const APP_NAME: str = "TLIG Benchmark"
+const WINDOW_W: f32 = 1280.0
+const WINDOW_H: f32 = 840.0
+
+/// What the threads and the window share.
+pub struct Links {
+    vars: Vars
+    /// Jobs that no thread has started yet.
+    todo: std.sync.Shared<std.sync.Mutex<Vec<Job>>>
+    hub: std.sync.Shared<std.sync.Mutex<Hub>>
+    done: std.sync.Shared<std.sync.Mutex<Vec<Done>>>
+    scan: std.sync.Shared<std.sync.Mutex<ScanState>>
+    bench: std.sync.Shared<std.sync.Mutex<BenchState>>
+    stop_bench: std.sync.Shared<std.sync.Atomic<u64>>
+    desk: std.sync.Shared<std.sync.Mutex<Desk>>
+}
+
+/// What jobs may use.
+pub bundle WorkHost = { Host, Compute, DiskAccess, std.tasks.Tasks, std.os.Libc }
+
+/// How the window opens.
+pub struct Opening { page: Option<Page> = .None, recording: str = "", saver: bool = false }
+
+fn deed(vars: Vars, d: Deed) needs { WorkHost } fails { Failure } {
+    match d {
+        .Lock(id) => lock_session(id)?
+        .SignOut(id) => sign_out(id)?
+        .Service { service, verb } => service_act(service, verb)?
+        .Uninstall { source, id } => { let _ = run(uninstall_command(source, id))? }
+    }
+    let _ = vars.map.len()
+}
+
+/// Does the next job, on a thread of its own.
+fn work(l: Links) needs { WorkHost } {
+    let next = std.sync.Shared.with_mutex(l.todo, { mut v => v.try_remove(0) })
+    let .Some(j) = next else { return }
+    let vars = l.vars
+    let d: Done = match j {
+        .Facts => .Facts(gather(vars))
+        .Services => .Services(try list_services())
+        .Startup => .Startup(list_startup(vars))
+        .Sessions => .Sessions(try list_sessions(vars))
+        .Connections => .Connections(list_connections())
+        .Apps => .Apps(try list_apps(vars))
+        .Drivers => .Drivers(list_drivers())
+        .Icons => {
+            let (entries, pictures) = load_icons(vars)
+            .Icons(entries, pictures)
+        }
+        .Update => .Update(try check_update())
+        .Addresses => .Addresses(phone_addresses())
+        .Saved => .Saved(saved(vars.recordings()))
+        .Skins => {
+            let (list, errors) = load_skins(vars.skins())
+            .Skins(list, errors)
+        }
+        .Load { path } => .Loaded(try Recording.load(path))
+        .Pick { purpose } => {
+            let r = try choose(if purpose is .Recording { .OpenRecording } else { .OpenFolder }, "")
+            match r {
+                .Ok(path) => .Picked { purpose, path: path.clone() }
+                .Err(e) => .Exported(.Err(e.clone()))
+            }
+        }
+        .SaveAs { name, text } => .Exported(try save_as(name, text))
+        .ModuleInfo { name } => .Detail { of: name.clone(), text: try module_info(name) }
+        .ServiceLog { service } => .Detail { of: service.row(), text: try service_log(service) }
+        .OpenFiles { id } => .OpenFiles { id, files: try open_files(id.pid) }
+        .Do { deed: d, done } => .Did { done: done.clone(), result: try deed(vars, d) }
+        .Scan { path } => {
+            let r = try scan(path, l.scan)
+            let past = if r is .Ok(.Some(s)) { remember(vars, s) } else { past_scans(vars) }
+            .Scanned(move r, past)
+        }
+        .Bench { options, conditions, cpu } => {
+            let r = run_bench(options, l.bench, l.stop_bench)
+            if r is .Some(x) {
+                let full = x.clone()
+                full.cpu = if cpu.is_empty() { gather(vars).cpu.model.clone() } else { cpu.clone() }
+                full.disk = options.folder.clone()
+                full.conditions = conditions.clone()
+                .Benched(.Some(full))
+            } else { .Benched(.None) }
+        }
+    }
+    std.sync.Shared.with_mutex(l.done, { mut v => v.push(d.clone()) })
+}
+
+/// Returns whether anything was saved.
+fn save_as(name: str, text: str) -> bool needs { WorkHost } fails { Failure } {
+    let path = choose(.SaveFile, name)?
+    if path.is_empty() { return false }
+    try { std.sys.write_text(path, text)? } catch { e => fail Failure.io("Couldn't save the results", e) }
+    true
+}
+
+/// Starts this program again in another role.
+fn launch_self(args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let argv: Vec<str> = [link_to("/proc/self/exe") ?? BIN]
+    argv.append_cloned(args)
+    launch(argv)
+}
+
+/// Opens a folder, file or web page with the desktop's own app.
+fn open_outside(mut a: State, what: str) needs { std.sys.Process } {
+    if !launch(["xdg-open", what.clone()]) { a.fail("Couldn't open $what") }
+}
+
+/// Everything known before the window opens.
+fn first_state(vars: Vars, o: Opening) -> State needs { Whole } {
+    let a = State.open_with(vars.clone(), Settings.load(vars), true)
+    a.zone = zone_at(now())
+    let mine = numbers(value_of(read("/proc/self/status") ?? "", "Uid:") ?? "")
+    if mine.len() > 1 { a.me = mine[1].to_u32() }
+    a.history = AppHistory.load(vars)
+    a.results = bench_history(vars)
+    a.past = past_scans(vars)
+    let theme = omarchy_theme(vars)
+    if !theme.is_empty() { a.system = omarchy_palette(theme) }
+    a.recolor()
+    if o.page is .Some(p) { a.update(.Open(p)) }
+    if o.saver { a.update(.Saver(true)) }
+    if !o.recording.is_empty() { a.update(.LoadRecording(o.recording.clone())) }
+    if a.settings.check_updates { a.start(.Update) }
+    a
+}
+
+/// Opens the main window and stays until it is closed.
+pub fn window_main(vars: Vars, o: Opening) needs { Whole } {
+    let a = first_state(vars, o)
+    let l = Links {
+        vars: vars.clone()
+        todo: std.sync.Shared.new_mutex<Vec<Job>>([])
+        hub: std.sync.Shared.new_mutex(Hub { interval_ms: a.settings.interval_ms, include_self: a.settings.include_self })
+        done: std.sync.Shared.new_mutex<Vec<Done>>([])
+        scan: std.sync.Shared.new_mutex(ScanState {})
+        bench: std.sync.Shared.new_mutex(BenchState {})
+        stop_bench: std.sync.Shared.new_atomic<u64>(0)
+        desk: std.sync.Shared.new_mutex(Desk { devices: load_devices(vars) })
+    }
+    scope {
+        let sampler = fork { sampling(l.hub) }
+        show_window(mut a, l)
+        std.tasks.Task.join_ok(move sampler)
+    }
+    let Links { todo, hub, done, scan, bench, stop_bench, desk, .. } = move l
+    std.sync.Shared.release_mutex(move todo)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move done)
+    std.sync.Shared.release_mutex(move scan)
+    std.sync.Shared.release_mutex(move bench)
+    std.sync.Shared.release_atomic(move stop_bench)
+    std.sync.Shared.release_mutex(move desk)
+}
+
+fn show_window(mut a: State, l: Links) needs { Whole } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let share = share_dir()
+    for (face, file, fallback) in FACES {
+        let path = "$share/fonts/$file"
+        r.font(face, if is_file(path) { path } else { fallback })
+    }
+    let logo = read_logo("$share/channel.png")
+    let scale = 100u16
+    let first = true
+    let (saved_at, theme_at) = (0u64, 0u64)
+    let theme = omarchy_theme(a.vars)
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let going = r.next(
+                mut a,
+                { s, mut shell =>
+                    // Wayland takes the window's application id from this title, and that has to
+                    // match the name of the .desktop file.
+                    shell.window_with(ui.app.MAIN, APP_ID, ui.app.WindowSpec {
+                        kind: .Standard { initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H }, min: .Some(ui.Size { w: 720.0, h: 480.0 }) }
+                        theme: if s.palette.dark { .Dark } else { .Light }
+                        capacity: 8192
+                    })
+                    shell.on_close(.Close)
+                    shell.on_change({ i => Msg.Resized { w: i.w, h: i.h, focused: i.focused } })
+                    shell.every("tick", std.time.millis(s.tick_ms().to_i64()), .Wake)
+                },
+                { _id, s, mut v => draw(s, mut v) },
+                { mut s, move msg, mut cmds =>
+                    s.update(msg)
+                    if s.asks.any({ x => x is .Fullscreen }) { cmds.fullscreen() }
+                },
+            )
+            if !going || a.closing { break }
+            // Threads that are done.
+            let i = 0u64
+            while i < jobs.len() {
+                if std.tasks.Task.is_finished(jobs[i]) { if jobs.try_remove(i) is .Some(t) { std.tasks.Task.join_ok(move t) } } else { i += 1 }
+            }
+            if r.has_open_error(ui.app.MAIN) {
+                std.sys.Stdio.eprintln("The window could not be opened. $APP_NAME needs Wayland or X11 and a Vulkan driver.")
+                std.sys.Process.exit(1)
+                break
+            }
+            if first {
+                first = false
+                let _ = r.with_window(ui.app.MAIN) { mut w =>
+                    let _ = w.set_title(APP_NAME)
+                    if logo is .Some(p) { a.logo = .Some(w.upload_image(p.rgba, p.w, p.h)) }
+                }
+            }
+            if a.settings.text_size != scale {
+                let (ow, oh) = (a.w * scale.to_f32() / a.settings.text_size.to_f32(), a.h * scale.to_f32() / a.settings.text_size.to_f32())
+                scale = a.settings.text_size
+                let _ = r.with_window(ui.app.MAIN) { mut w =>
+                    let _ = w.set_ui_scale(scale.to_u64() * 10)
+                    w.set_logical_size(ow.to_u32(), oh.to_u32())
+                }
+            }
+            // Pictures of apps go to the graphics card once.
+            if !a.icons.pictures.is_empty() {
+                let pictures = std.mem.take(mut a.icons.pictures)
+                let images: Vec<ui.ImageId> = []
+                let _ = r.with_window(ui.app.MAIN) { mut w =>
+                    for i in 0..pictures.len() {
+                        let old = if i < a.icons.images.len() { a.icons.images[i] } else { ui.ImageId.none() }
+                        images.push(w.replace_image(old, pictures[i].rgba, pictures[i].w, pictures[i].h))
+                    }
+                }
+                a.icons.images = images
+            }
+            let now_ns = std.sys.Clock.now()
+            // Readings and results from the other threads.
+            let (latest, fresh, recording) = std.sync.Shared.with_mutex(l.hub, { mut h =>
+                h.interval_ms = a.settings.interval_ms
+                h.include_self = a.settings.include_self
+                (std.mem.take(mut h.latest), std.mem.take(mut h.fresh), h.recording())
+            })
+            if move latest is .Some(s) {
+                if a.settings.remote {
+                    let summary = phone_summary(s)
+                    std.sync.Shared.with_mutex(l.desk, { mut d => { d.now = summary } })
+                }
+                a.measured(move s, move fresh)
+            }
+            // The phone view starts and stops with its setting.
+            if look_after_phones(mut a, l, now_ns) { jobs.push_linear(fork { serve_phones(l.vars, a_port(l), l.desk) }) }
+            a.recording = recording
+            let done = std.sync.Shared.with_mutex(l.done, { mut v => std.mem.take(mut v) })
+            for d in done { a.finished(d.clone()) }
+            if a.scanning is .Some(_) { a.scanning = .Some(std.sync.Shared.with_mutex(l.scan, { mut s => s.clone() })) }
+            if a.benching is .Some(_) { a.benching = .Some(std.sync.Shared.with_mutex(l.bench, { mut s => s.clone() })) }
+            if now_ns - theme_at > 1000000000 {
+                theme_at = now_ns
+                let t = omarchy_theme(a.vars)
+                if t != theme {
+                    theme = t
+                    a.system = omarchy_palette(theme)
+                    a.recolor()
+                }
+            }
+            if saved_at == 0 { saved_at = now_ns } else if now_ns - saved_at > 60000000000 {
+                saved_at = now_ns
+                a.history.save(a.vars)
+            }
+            a.tick(now_ns, now())
+            // Dragging a slider changes a setting many times: write once it is let go.
+            if a.drag is .None && std.json.encode(a.settings) != std.json.encode(a.saved) {
+                a.saved = a.settings.clone()
+                let r = try a.settings.save(a.vars)
+                if r is .Err(e) { a.fail(e.message) }
+            }
+            let asks = std.mem.take(mut a.asks)
+            for x in asks {
+                match x {
+                    .Job(j) => {
+                        if j is .Scan { .. } { std.sync.Shared.with_mutex(l.scan, { mut s => { s = ScanState {} } }) }
+                        if j is .Bench { .. } { l.stop_bench.with { s => s.store(0, .Relaxed) } }
+                        std.sync.Shared.with_mutex(l.todo, { mut v => v.push(j.clone()) })
+                        jobs.push_linear(fork { work(l) })
+                    }
+                    .Copy(text) => { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.clipboard_write(text) } } }
+                    _ => carry_out(mut a, l, x)
+                }
+            }
+            r.invalidate(ui.app.MAIN)
+        }
+        end_program(a, l)
+        std.Vec.drain_with(move jobs) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+fn a_port(l: Links) -> u64 { std.sync.Shared.with_mutex(l.desk, { mut d => d.port }) }
+
+/// Tells the server what the settings say and shows what it says. Returns whether to start it.
+fn look_after_phones(mut a: State, l: Links, now_ns: u64) -> bool {
+    let want = a.settings.remote
+    let port = a.settings.remote_port.to_u64()
+    let (info, error, start) = std.sync.Shared.with_mutex(l.desk, { mut d =>
+        let error = std.mem.take(mut d.error)
+        let start = want && !d.serving && error.is_empty()
+        d.on = want && error.is_empty()
+        if start { d.serving = true; d.port = port }
+        let left = if d.pairing is .Some(p) { if p.until > now_ns { (p.until - now_ns + 999999999) / 1000000000 } else { 0 } } else { 0u64 }
+        (RemoteInfo {
+            on: d.serving && !d.fingerprint.is_empty()
+            port: d.port
+            fingerprint: d.fingerprint.clone()
+            code: if left > 0 && d.pairing is .Some(p) { p.code.clone() } else { "" }
+            left
+            devices: d.devices.map { x => (x.hash.clone(), x.name.clone(), x.added) }
+        }, error, start)
+    })
+    a.remote = info
+    if !error.is_empty() {
+        // The setting goes off, so that the page says what is true.
+        a.settings.remote = false
+        a.remote_error = error
+    }
+    start
+}
+
+/// Saves everything and ends the program.
+fn end_program(a: State, l: Links) needs { Whole } {
+    // Closing the window ends a recording properly instead of cutting it short.
+    let _ = std.sync.Shared.with_mutex(l.hub, { mut h =>
+        h.stop = true
+        try h.stop_recording()
+    })
+    a.history.save(a.vars)
+    let _ = try a.settings.save(a.vars)
+    if a.settings.close_to_tray && !a.quitting { let _ = launch_self(["--tray"]) }
+    // A job may still wait for something that never comes, such as a file dialog.
+    std.sys.Process.exit(0)
+}
+
+/// How often the window looks around, in milliseconds.
+pub fn State.tick_ms(a: State) -> u64 {
+    let pace = a.pace()
+    if a.scanning is .Some(_) || a.benching is .Some(_) || a.working > 0 { return std.num.min(pace, 100) }
+    let soon = a.tip is .Some(_) || a.latest.generation == 0 || !a.toasts.is_empty()
+    std.num.min(pace, if soon { 200 } else { 500 })
+}
+
+fn read_logo(path: str) -> Option<Picture> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    picture_from(bytes, false, 256)
+}
+
+/// Does what needs the computer but no other thread and no window.
+fn carry_out(mut a: State, l: Links, x: Need) needs { Whole } {
+    match x {
+        .Open(what) => {
+            if what == a.vars.skins() { let _ = try std.sys.Fs.make_dir_all(what) }
+            open_outside(mut a, what)
+        }
+        .Launch(args) => { if !launch_self(args) { a.fail("Couldn't start $APP_NAME again") } }
+        .StartRecording => {
+            let folder = a.vars.recordings()
+            let r = std.sync.Shared.with_mutex(l.hub, { mut h => try h.start_recording(folder) })
+            if r is .Err(e) { a.fail(e.message) } else { a.say(a.t("Recording")) }
+        }
+        .StopRecording => {
+            let r = std.sync.Shared.with_mutex(l.hub, { mut h => try h.stop_recording() })
+            match r {
+                .Ok(.Some(path)) => a.say("Saved ${last_part(path)}")
+                .Ok(.None) => {}
+                .Err(e) => a.fail(e.message)
+            }
+            a.recordings.stale()
+        }
+        .Remote(_) => {}
+        .Pair => {
+            let at = std.sys.Clock.now()
+            std.sync.Shared.with_mutex(l.desk, { mut d => d.open_pairing(at) })
+        }
+        .Forget(hash) => {
+            let left = std.sync.Shared.with_mutex(l.desk, { mut d => { d.devices = d.devices.filter { x => x.hash != hash }; d.devices.clone() } })
+            save_devices(l.vars, left)
+        }
+        .Space => a.space = Kernel.free_space(a.folder.trim())
+        .StopScan => std.sync.Shared.with_mutex(l.scan, { mut s => { s.cancel = true } })
+        .StopBench => l.stop_bench.with { s => s.store(1, .Relaxed) }
+        .SaveSettings => {
+            a.saved = a.settings.clone()
+            let r = try a.settings.save(a.vars)
+            if r is .Err(e) { a.fail(e.message) }
+        }
+        .SaveResults => {
+            let r = try save_bench_history(a.vars, a.results)
+            if r is .Err(e) { a.fail(e.message) }
+        }
+        .SavePast => save_scans(a.vars, a.past)
+        .Delete(path) => {
+            let r = try std.sys.Fs.remove(path)
+            if r is .Err(e) { a.fail("Couldn't delete it: ${e.kind.message()}") }
+        }
+        .Run(m) => act_on(mut a, m)
+        _ => {}
+    }
+}
+
+fn act_on(mut a: State, m: Msg) needs { Whole } {
+    match m {
+        .Signal { name, ids, action } => {
+            let failed: Vec<str> = []
+            for id in ids {
+                let r = try act(id, action)
+                if r is .Err(e) { failed.push(e.message.clone()) }
+            }
+            // Helpers often exit by themselves as soon as the main process goes.
+            if failed.len() == ids.len() && !failed.is_empty() { a.fail(failed[0]); return }
+            a.say(match action {
+                .End => "Asked $name to close"
+                .Kill => "Stopped $name"
+                .Suspend => "Suspended $name"
+                .Resume => "Resumed $name"
+            })
+        }
+        .Nice { name, id, nice, level } => {
+            let r = try set_nice(id, nice)
+            if r is .Err(e) { a.fail(e.message) } else { a.say("$name: ${level.lower()} priority") }
+        }
+        .Processors { name, id } => a.processors = .Some(Processors { name: name.clone(), id, set: affinity(id.pid) })
+        .SetProcessors(ok) => {
+            let .Some(p) = std.mem.take(mut a.processors) else { return }
+            if !ok { return }
+            let r = try set_affinity(p.id, p.set)
+            if r is .Err(e) { a.fail(e.message) } else { a.say("${p.name} now uses ${p.set.len()} of ${a.latest.cpu.cores.len()} processors") }
+        }
+        .SetStartup { path, id, name, on } => {
+            let r = try set_startup(a.vars, path, id, on)
+            if r is .Err(e) { a.fail(e.message) } else { a.say("$name ${if on { "will" } else { "won't" }} start when you log in") }
+        }
+        _ => {}
+    }
+}

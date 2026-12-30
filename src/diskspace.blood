@@ -1,0 +1,266 @@
+/// Finds what is using a disk.
+namespace tlig
+
+/// How far a scan has come. The window reads it while the scan runs.
+pub struct ScanState { files: u64 = 0, bytes: u64 = 0, cancel: bool = false, current: str = "" }
+
+pub struct Node {
+    name: str,
+    size: u64 = 0,
+    files: u64 = 0,
+    dir: bool = false,
+    /// Largest first.
+    children: Vec<Node> = [],
+}
+
+pub struct BigFile { path: str, size: u64 }
+
+pub struct Scan {
+    root: str,
+    tree: Node,
+    largest: Vec<BigFile> = [],
+    denied: u64 = 0,
+    seconds: f64 = 0.0,
+    when: f64 = 0.0,
+}
+
+/// What stays in the history once a scan is finished.
+@derive(Eq, Show, std.Json)
+pub struct Past {
+    root: str,
+    when: f64,
+    size: u64,
+    files: u64,
+    top: Vec<Pair<str, u64>>,
+}
+
+const LARGEST: u64 = 200
+/// Folders keep this many children; the rest are summed into one entry.
+const KEEP: u64 = 60
+/// Smaller files are never listed among the largest.
+const MEGABYTE: u64 = 1048576
+
+/// What the threads of one scan share.
+struct Found {
+    /// Hard links: count each file once.
+    seen: Set<u64> = Set.new(),
+    largest: Vec<BigFile> = [],
+    denied: u64 = 0,
+}
+
+
+fn by_size(a: u64, b: u64) -> std.Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+/// The folders something is mounted on.
+fn mounted() -> Set<str> needs { std.sys.Fs } {
+    let set: Set<str> = Set.new()
+    let text = read("/proc/self/mounts") ?? ""
+    for l in text.lines() {
+        let f = l.split(" ")
+        if f.len() > 1 { let _ = set.insert(f[1].replace("\\040", " ")) }
+    }
+    set
+}
+
+/// Stays on one file system and never follows links. Nothing if cancelled.
+pub fn scan(root: str, state: std.sync.Shared<std.sync.Mutex<ScanState>>) -> Option<Scan> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { Failure } {
+    let start = std.sys.Clock.now()
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))? } catch { e => fail Failure.io("Couldn't open $root", e) }
+    if !(st.kind is .Dir) { fail Failure { message: "$root isn't a folder." } }
+    let found = std.sync.Shared.new_mutex(Found {})
+    let mounts = mounted()
+    let tree = wide(std.bytes.of_str(root), st.dev, mounts, state, found)
+    tree.name = root.clone()
+    let largest = std.sync.Shared.with_mutex(found) { mut f => std.mem.take(mut f.largest) }
+    let denied = std.sync.Shared.with_mutex(found) { mut f => f.denied }
+    std.sync.Shared.release_mutex(move found)
+    if std.sync.Shared.with_mutex(state, { mut s => s.cancel }) { return .None }
+    largest.sort_by { a, b => by_size(a.size, b.size) }
+    largest.truncate(LARGEST)
+    .Some(Scan { root: root.clone(), tree, largest, denied, seconds: (std.sys.Clock.now() - start).to_f64() / 1000000000.0, when: now() })
+}
+
+/// One name read from a folder.
+struct Entry { name: Vec<u8>, dir: bool, size: u64, ino: u64, links: u32, dev: u64 }
+
+/// Everything in one folder, or nothing if it can't be opened.
+fn entries(path: Vec<u8>) -> Option<Vec<Entry>> needs { std.os.Libc } {
+    let opened = try std.os.DirFd.open_dir_bytes(path)
+    let .Ok(d) = move opened else { return .None }
+    let v: Vec<Entry> = []
+    let buf = std.bytes.Bytes.new()
+    let cur = std.os.DirCursor.new()
+    let stx = std.os.zero_statx()
+    let mask = std.os.STATX_TYPE | std.os.STATX_NLINK | std.os.STATX_INO | std.os.STATX_SIZE | std.os.STATX_BLOCKS
+    loop {
+        let next = try { cur.next(d, mut buf, 32768)? } catch { std.os.Errno { .. } => .None }
+        let .Some(e) = next else { break }
+        let ok = try d.statx_in(buf, e.name_off, e.name_len, std.os.AT_SYMLINK_NOFOLLOW, mask, mut stx)
+        if ok is .Err(_) { continue }
+        let name = buf.view_of()[e.name_off..e.name_off + e.name_len].to_vec()
+        if name == [46u8] || name == [46u8, 46] { continue }
+        v.push(Entry { name, dir: stx.mode & 0xf000 == 0x4000, size: stx.blocks * 512, ino: stx.ino, links: stx.nlink, dev: stx.dev() })
+    }
+    std.os.DirFd.close_quiet(move d)
+    .Some(v)
+}
+
+fn under(path: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
+    let p = path.clone()
+    if p.is_empty() || p[p.len() - 1] != 47 { p.push(47) }
+    p.append_copy(name)
+    p
+}
+
+/// The files of one folder, and the folders in it that are still to be read.
+fn level(path: Vec<u8>, dev: u64, mounts: Set<str>, top: bool, state: std.sync.Shared<std.sync.Mutex<ScanState>>, found: std.sync.Shared<std.sync.Mutex<Found>>) -> (Node, Vec<Vec<u8>>) needs { std.os.Libc } {
+    let shown = std.text.from_utf8_lossy(path)
+    let n = Node { name: last_part(shown), dir: true }
+    if std.sync.Shared.with_mutex(state, { mut s => s.cancel }) { return (n, []) }
+    let .Some(list) = entries(path) else {
+        std.sync.Shared.with_mutex(found) { mut f => f.denied += 1 }
+        return (n, [])
+    }
+    let dirs: Vec<Vec<u8>> = []
+    let bytes: u64 = 0
+    let big: Vec<BigFile> = []
+    for e in list {
+        if e.dir {
+            let p = under(path, e.name)
+            // btrfs gives every subvolume its own device number, so / and /home differ there.
+            if e.dev == dev || !mounts.contains(std.text.from_utf8_lossy(p)) { dirs.push(p) }
+            continue
+        }
+        let ino = e.ino
+        if e.links > 1 && !std.sync.Shared.with_mutex(found, { mut f => f.seen.insert(ino) }) { continue }
+        // Space really used, not the apparent size: sparse files and compression count.
+        bytes += e.size
+        n.files += 1
+        let name = std.text.from_utf8_lossy(e.name)
+        if e.size > MEGABYTE { big.push(BigFile { path: join(shown, name), size: e.size }) }
+        n.children.push(Node { name, size: e.size, files: 1 })
+    }
+    n.size = bytes
+    let files = n.files
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.files += files
+        s.bytes += bytes
+        if top { s.current = shown.clone() }
+    }
+    if !big.is_empty() {
+        std.sync.Shared.with_mutex(found) { mut f =>
+            f.largest.append_cloned(big)
+            if f.largest.len() > LARGEST * 8 {
+                f.largest.sort_by { a, b => by_size(a.size, b.size) }
+                f.largest.truncate(LARGEST)
+            }
+        }
+    }
+    (n, dirs)
+}
+
+/// Adds the folders to a node, largest first, and sums up the small ones.
+fn finish(mut n: Node, move inside: Vec<Node>) {
+    n.children.append_move(inside)
+    for c in n.children { if c.dir { n.size += c.size; n.files += c.files } }
+    n.children.sort_by { a, b => by_size(a.size, b.size) }
+    if n.children.len() > KEEP {
+        let rest = Node { name: "${n.children.len() - KEEP} smaller items" }
+        for i in KEEP..n.children.len() { rest.size += n.children[i].size; rest.files += n.children[i].files }
+        n.children.truncate(KEEP)
+        n.children.push(rest)
+    }
+}
+
+/// A folder and everything in it, on this thread.
+fn deep(path: Vec<u8>, dev: u64, mounts: Set<str>, state: std.sync.Shared<std.sync.Mutex<ScanState>>, found: std.sync.Shared<std.sync.Mutex<Found>>) -> Node needs { std.os.Libc } {
+    let (n, dirs) = level(path, dev, mounts, false, state, found)
+    let inside: Vec<Node> = []
+    for d in dirs { inside.push(deep(d, dev, mounts, state, found)) }
+    finish(mut n, inside)
+    n
+}
+
+/// A folder and everything in it, on all threads: they share out the first level that has more
+/// than one folder.
+fn wide(path: Vec<u8>, dev: u64, mounts: Set<str>, state: std.sync.Shared<std.sync.Mutex<ScanState>>, found: std.sync.Shared<std.sync.Mutex<Found>>) -> Node needs { std.os.Libc, std.tasks.Tasks } {
+    let (n, dirs) = level(path, dev, mounts, true, state, found)
+    let inside: Vec<Node> = []
+    if dirs.len() == 1 { inside.push(wide(dirs[0], dev, mounts, state, found)) }
+    else { inside = std.tasks.par_map_dynamic(dirs, 1) { d => deep(d, dev, mounts, state, found) } }
+    finish(mut n, inside)
+    n
+}
+
+/// The folder reached by following names from here.
+pub fn Node.find(n: Node, path: Vec<str>) -> Option<view Node> from { n } { n.find_from(path, 0) }
+
+fn Node.find_from(n: Node, path: Vec<str>, i: u64) -> Option<view Node> from { n } {
+    if i == path.len() { return .Some(n) }
+    for k in 0..n.children.len() { if n.children[k].dir && n.children[k].name == path[i] { return n.children[k].find_from(path, i + 1) } }
+    .None
+}
+
+fn scans_path(vars: Vars) -> str { join(vars.data(), "disk-scans.json") }
+
+pub fn past_scans(vars: Vars) -> Vec<Past> needs { std.sys.Fs } {
+    try { std.json.decode<Vec<Past>>(read(scans_path(vars)) ?? "[]")? } catch { std.json.Bad { .. } => [] }
+}
+
+/// Adds a finished scan to the history and gives the new history.
+pub fn remember(vars: Vars, s: Scan) -> Vec<Past> needs { std.sys.Fs } {
+    let top: Vec<Pair<str, u64>> = []
+    for c in s.tree.children { if top.len() < 12 { top.push(Pair { a: c.name.clone(), b: c.size }) } }
+    let h = [Past { root: s.root.clone(), when: s.when, size: s.tree.size, files: s.tree.files, top }]
+    h.append_move(past_scans(vars))
+    h.truncate(50)
+    save_scans(vars, h)
+    h
+}
+
+pub fn save_scans(vars: Vars, h: Vec<Past>) needs { std.sys.Fs } {
+    let _ = try write_atomic(scans_path(vars), std.json.encode(h))
+}
+
+@derive(Copy, Eq, Show)
+pub struct Area { x: f32, y: f32, w: f32, h: f32 }
+
+fn worst(side: f32, sum: f32, most: f32, least: f32) -> f32 {
+    std.num.max((side * side * most) / (sum * sum), (sum * sum) / (side * side * std.num.max(least, 0.000001f32)))
+}
+
+/// Squarified treemap: rectangles whose area matches each value.
+pub fn treemap(values: Vec<u64>, within: Area) -> Vec<Area> {
+    let total = 0.0
+    for v in values { total += v.to_f64() }
+    let r = within
+    let out: Vec<Area> = []
+    if total <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
+        for _ in values { out.push(Area { x: r.x, y: r.y, w: 0.0, h: 0.0 }) }
+        return out
+    }
+    let scale = r.w.to_f64() * r.h.to_f64() / total
+    let areas: Vec<f32> = values.map { v => (v.to_f64() * scale).to_f32() }
+    let i: u64 = 0
+    while i < areas.len() {
+        let side = std.num.max(std.num.min(r.w, r.h), 0.001f32)
+        let first = std.num.max(areas[i], 0.000001f32)
+        let sum = first
+        let j = i + 1
+        while j < areas.len() && worst(side, sum + areas[j], first, areas[j]) <= worst(side, sum, first, areas[j - 1]) {
+            sum += areas[j]
+            j += 1
+        }
+        let thick = std.num.min(sum / side, std.num.max(r.w, r.h))
+        let off: f32 = 0.0
+        let wide = r.w >= r.h
+        for k in i..j {
+            let len = areas[k] / std.num.max(thick, 0.000001f32)
+            out.push(if wide { Area { x: r.x, y: r.y + off, w: thick, h: len } } else { Area { x: r.x + off, y: r.y, w: len, h: thick } })
+            off += len
+        }
+        if wide { r.x += thick; r.w = std.num.max(r.w - thick, 0.0f32) } else { r.y += thick; r.h = std.num.max(r.h - thick, 0.0f32) }
+        i = j
+    }
+    out
+}

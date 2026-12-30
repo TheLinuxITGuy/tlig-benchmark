@@ -1,0 +1,42 @@
+namespace tlig
+
+fn moment(t: f64) -> Snapshot {
+    let facts = ProcFacts { name: "app", cmdline: "app --password=hunter2", user: "me" }
+    let s = Snapshot { t, procs: [Proc { pid: 9, facts }] }
+    s.cpu.usage = .Some(t.to_f32())
+    s
+}
+
+test "a recording comes back without private details" {
+    provide { std.sys.Host } {
+        let d = scratch("rec-a")?
+        let w = Writer.create(d, 1000)?
+        for i in 0..25 { w.push(moment(100.0 + i.to_f64()))? }
+        assert w.seconds() == 24.0
+        let p = w.finish()?
+        let r = Recording.load(p)?
+        assert r.frames.len() == 25 && r.frames[24].t - r.frames[0].t == 24.0 && !r.cut_short
+        assert r.frames[3].cpu.usage == .Some(103.0)
+        assert r.frames[0].procs[0].facts.name == "app" && r.frames[0].procs[0].facts.cmdline == ""
+        assert saved(d).len() == 1
+        let other = Writer.create(d, 1000)?
+        assert other.path != p
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a recording survives a crash, and junk is refused" {
+    provide { std.sys.Host } {
+        let d = scratch("rec-b")?
+        let w = Writer.create(d, 1000)?
+        for i in 0..35 { w.push(moment(i.to_f64()))? }
+        let p = w.finish()?
+        let whole = std.sys.Fs.read(p)?
+        std.sys.Fs.write(p, whole[..whole.len() - 60].to_vec())?
+        let r = Recording.load(p)?
+        assert r.cut_short && r.frames.len() >= 25
+        std.sys.Fs.write(p, std.bytes.of_str("hello"))?
+        assert (try Recording.load(p)) is .Err(_)
+        std.sys.Fs.remove_tree(d)?
+    }
+}

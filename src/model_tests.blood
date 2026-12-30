@@ -1,0 +1,42 @@
+namespace tlig
+
+test "missing is not zero" {
+    let s = Snapshot {}
+    assert s.disk_bps() is .None
+    assert s.gpu_busy() is .None
+    assert s.watts() is .None
+    assert s.thermal_state() == "Unknown"
+}
+
+test "virtual interfaces are not counted twice" {
+    let s = Snapshot { nets: [
+        Net { physical: true, rx_bps: .Some(10.0), tx_bps: .Some(0.0) },
+        Net { physical: false, rx_bps: .Some(10.0), tx_bps: .Some(0.0) },
+    ] }
+    assert s.net_bps() == .Some(10.0)
+}
+
+test "readings are written the way older recordings have them" {
+    let r: Vec<Reading<f32>> = [.Ok(1.5), .Unsupported, .Denied("no \"x\""), .Pending]
+    let text = std.json.encode(r)
+    assert text == "[{\"Ok\":1.5},\"Unsupported\",{\"Denied\":\"no \\\"x\\\"\"},\"Pending\"]"
+    assert std.json.decode<Vec<Reading<f32>>>(text)? == r
+    assert (try std.json.decode<Reading<f32>>("{\"Oops\":1}")) is .Err(_)
+}
+
+test "a snapshot from an older release" {
+    let text = "{\"t\":12.5,\"generation\":3,\"cpu\":{\"usage\":7.25,\"kernel\":null,\"cores\":[{\"usage\":1.0,\"kernel\":0.5,\"mhz\":null,\"kind\":\"Performance\",\"node\":0}],\"mhz\":null,\"max_mhz\":4000.0,\"load\":[1.0,2.0,3.0],\"processes\":2,\"threads\":9,\"ctx_per_s\":null,\"uptime\":5.0},\"power\":{\"watts\":\"Pending\",\"source\":\"\",\"domains\":[[\"package\",3.5]],\"on_ac\":null,\"batteries\":[],\"profile\":null,\"governor\":null,\"driver\":null,\"preference\":null,\"boost\":true},\"procs\":[{\"pid\":1,\"ppid\":0,\"start\":4,\"facts\":{\"name\":\"init\",\"cmdline\":\"\",\"exe\":\"\",\"user\":\"\",\"uid\":0,\"kernel\":false,\"app\":null},\"state\":\"S\",\"cpu\":0.5,\"mem\":9,\"threads\":1,\"nice\":0,\"cpu_time\":0.0,\"faults\":0,\"read_bps\":{\"Ok\":1.0},\"write_bps\":{\"Denied\":\"x\"},\"net_bps\":\"Unsupported\",\"gpu\":\"Pending\"}]}"
+    let s = std.json.decode<Snapshot>(text)?
+    assert s.t == 12.5 && s.cpu.usage == .Some(7.25) && s.cpu.cores[0].kind == .Performance
+    assert s.power.domains[0] == (Pair<str, f32> { a: "package", b: 3.5 }) && s.power.watts == .Pending
+    assert s.procs[0].facts.name == "init" && s.procs[0].state_name() == "sleeping" && s.procs[0].write_bps == .Denied("x")
+    let again = std.json.encode(s)
+    assert std.json.encode(std.json.decode<Snapshot>(again)?) == again
+}
+
+test "slim keeps the busiest and the largest" {
+    let s = Snapshot {}
+    for i in 0..20 { s.procs.push(Proc { pid: i.to_i32(), cpu: i.to_f32(), mem: 100 - i }) }
+    let kept = s.slim(4).procs.map { p => p.pid }
+    assert kept == [19, 18, 17, 16, 0, 1]
+}

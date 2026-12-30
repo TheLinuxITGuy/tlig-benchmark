@@ -1,0 +1,368 @@
+/// Watch this computer from a phone's browser. Off by default, read-only, encrypted, and limited
+/// to paired devices on the local network or a VPN.
+namespace tlig
+
+const PAIRING_NS: u64 = 180_000_000_000
+const TRIES: u64 = 5
+const MAX_CLIENTS: u64 = 16
+const SECOND: u64 = 1_000_000_000
+/// No 0/O or 1/I: the code is read off one screen and typed on another.
+const CODE_LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const CERT_HOST: str = "tlig-benchmark.local"
+const RULES: str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'\r\n"
+
+@derive(Eq, Show, std.Json)
+pub struct Paired {
+    name: str
+    added: f64
+    /// SHA-256 of its key: this file alone can't be used to connect.
+    hash: str
+}
+
+pub struct Pairing { code: str, until: u64, tries: u64 = 0 }
+
+/// What the window and the server share.
+pub struct Desk {
+    on: bool = false
+    /// Whether the server runs; it may take a moment to stop.
+    serving: bool = false
+    port: u64 = 0
+    fingerprint: str = ""
+    error: str = ""
+    pairing: Option<Pairing> = .None
+    devices: Vec<Paired> = []
+    /// The latest readings, ready to send.
+    now: str = ""
+}
+
+@derive(std.Json) struct PhoneCpu { usage: Option<f32>, kernel: Option<f32>, mhz: Option<f32>, cores: Vec<f32>, processes: u64, uptime: f64 }
+@derive(std.Json) struct PhoneMemory { used: u64, total: u64, cached: u64, swap: u64 }
+@derive(std.Json) struct PhoneDisk { busy: Option<f32>, read: Option<f32>, write: Option<f32> }
+@derive(std.Json) struct PhoneNet { rx: Option<f32>, tx: Option<f32> }
+@derive(std.Json) struct PhoneGpu { name: str, busy: Option<f32>, temp: Option<f32> }
+@derive(std.Json) struct PhoneProcess { name: str, cpu: f32, mem: u64 }
+@derive(std.Json) struct PhoneView {
+    t: f64, cpu: PhoneCpu, memory: PhoneMemory, disk: PhoneDisk, net: PhoneNet, gpus: Vec<PhoneGpu>, watts: Option<f32>, temp: Option<f32>, thermal: str, top: Vec<PhoneProcess>
+}
+
+/// Only what the phone shows. No command lines, users or addresses.
+pub fn phone_summary(s: Snapshot) -> str {
+    std.json.encode(PhoneView {
+        t: s.t
+        cpu: PhoneCpu { usage: s.cpu.usage, kernel: s.cpu.kernel, mhz: s.cpu.mhz, cores: s.cpu.cores.map { c => std.f32.round(c.usage) }, processes: s.cpu.processes.to_u64(), uptime: s.cpu.uptime }
+        memory: PhoneMemory { used: s.mem.used, total: s.mem.total, cached: s.mem.cached, swap: s.mem.swap_used }
+        disk: PhoneDisk { busy: s.disk_busy(), read: s.disk_read(), write: s.disk_write() }
+        net: PhoneNet { rx: s.net_rx(), tx: s.net_tx() }
+        gpus: s.gpus.map { g => PhoneGpu { name: g.name.clone(), busy: g.busy.get(), temp: g.temp } }
+        watts: s.watts()
+        temp: s.hotspot()
+        thermal: s.thermal_state()
+        top: s.top_by_cpu(8).map { i => PhoneProcess { name: s.procs[i].facts.name.clone(), cpu: s.procs[i].cpu, mem: s.procs[i].mem } }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Request { method: str = "", path: str = "", cookie: str = "", agent: str = "", body: Vec<u8> = [] }
+
+pub enum Read { More, Bad, Got { request: Request, used: u64 } }
+
+const LIMIT: u64 = 16384
+
+/// Reads one request from what came in so far.
+pub fn read_request(data: [u8]) -> Read {
+    let end = 0u64
+    while end + 4 <= data.len && !(data[end] == '\r' && data[end + 1] == '\n' && data[end + 2] == '\r' && data[end + 3] == '\n') { end += 1 }
+    if end + 4 > data.len { return if data.len > LIMIT { .Bad } else { .More } }
+    if end > LIMIT { return .Bad }
+    let lines = std.text.from_utf8_lossy(data[0..end]).split("\r\n")
+    let first: Vec<str> = if lines.is_empty() { [] } else { lines[0].split(" ") }
+    if first.len() < 2 { return .Bad }
+    let r = Request { method: first[0].clone(), path: first[1].clone() }
+    let len = 0u64
+    for l in lines {
+        let .Some(at) = l.find_byte_from(0, { c => c == ':' }) else { continue }
+        let value = l[at + 1..l.len].trim()
+        match l[0..at].lower() {
+            "content-length" => {
+                let n = std.num.parse_u64(value) ?? 4097
+                if n > 4096 { return .Bad }
+                len = n
+            }
+            "transfer-encoding" => return .Bad
+            "cookie" => r.cookie = value
+            "user-agent" => r.agent = value
+            _ => {}
+        }
+    }
+    if data.len < end + 4 + len { return .More }
+    for b in data[end + 4..end + 4 + len] { r.body.push(b) }
+    .Got { request: r, used: end + 4 + len }
+}
+
+/// An answer: the status, what kind of thing it is, more headers, and the thing itself.
+pub struct Response { status: str, kind: str = "application/json", extra: str = "", body: str }
+
+fn refusal(status: str, message: str) -> Response { Response { status: status.clone(), body: std.json.encode(PhoneError { error: message.clone() }) } }
+@derive(std.Json) struct PhoneError { error: str }
+@derive(std.Json) struct PhoneCode { code: str = "" }
+
+/// Takes the same time wherever the first difference is.
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let d: u8 = 0
+    for i in 0..a.len { d = d | (a[i] ^ b[i]) }
+    d == 0
+}
+
+fn key_hash(key: str) -> str { std.enc.hex_str(std.crypto.sha256(key)) }
+
+fn is_paired(r: Request, d: Desk) -> bool {
+    for c in r.cookie.split(";") {
+        let .Some(key) = after(c.trim(), "tlig=") else { continue }
+        let h = key_hash(key)
+        let found = false
+        for x in d.devices { if same_bytes(x.hash, h) { found = true } }
+        return found
+    }
+    false
+}
+
+pub fn device_name(agent: str) -> str {
+    for n in ["iPhone", "iPad", "Android", "Windows", "Mac", "Linux"] { if agent.contains(n) { return n.clone() } }
+    "Browser"
+}
+
+/// Opens pairing with a new code.
+pub fn Desk.open_pairing(mut d: Desk, now_ns: u64) needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(6)? } catch { std.os.Errno { .. } => return }
+    let code = ""
+    for b in bytes { let i = b.to_u64() % 32; code.push(CODE_LETTERS[i..i + 1]) }
+    d.pairing = .Some(Pairing { code, until: now_ns + PAIRING_NS })
+}
+
+/// Answers a request. `page` is the page that phones show, `now_ns` a clock that only goes forward
+/// and `wall` the time of day.
+pub fn Desk.answer(mut d: Desk, r: Request, page: str, now_ns: u64, wall: f64) -> Response needs { std.sys.Random } {
+    if r.method == "GET" && r.path == "/" && !page.is_empty() { return Response { status: "200 OK", kind: "text/html; charset=utf-8", body: page.clone() } }
+    if r.method == "GET" && r.path == "/api/now" {
+        if !is_paired(r, d) { return refusal("401 Unauthorized", "pair") }
+        if d.now.is_empty() { return refusal("503 Service Unavailable", "No readings yet.") }
+        return Response { status: "200 OK", body: d.now.clone() }
+    }
+    if r.method != "POST" || r.path != "/api/pair" { return refusal("404 Not Found", "Not found.") }
+    let no = "403 Forbidden"
+    let closed = "Pairing is closed. Open it again on the computer."
+    let code = (try { std.json.decode_bytes<PhoneCode>(r.body)? } catch { std.json.Bad { .. } => PhoneCode {} }).code.trim().upper()
+    let .Some(p) = std.mem.take(mut d.pairing) else { return refusal(no, closed) }
+    if p.until <= now_ns { return refusal(no, closed) }
+    if !same_bytes(code, p.code) {
+        p.tries += 1
+        if p.tries >= TRIES { return refusal(no, "Too many wrong codes. Open pairing again on the computer.") }
+        d.pairing = .Some(p)
+        return refusal(no, "That code isn't right.")
+    }
+    // One code pairs one phone.
+    let key = std.enc.hex_str(try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return refusal("503 Service Unavailable", "No random numbers.") })
+    d.devices.push(Paired { name: device_name(r.agent), added: wall, hash: key_hash(key) })
+    Response { status: "200 OK", extra: "Set-Cookie: tlig=$key; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict\r\n", body: "{\"ok\":true}" }
+}
+
+fn Response.bytes(a: Response) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let head = "HTTP/1.1 ${a.status}\r\nContent-Type: ${a.kind}\r\nContent-Length: ${a.body.len}\r\n$RULES${a.extra}\r\n"
+    let h: [u8] = head
+    let b: [u8] = a.body
+    for x in h { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+/// Whether an address is on this network or a VPN. Everybody else is hung up on.
+pub fn nearby(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v) => {
+            let o = v.octets()
+            // 100.64/10 is what Tailscale and similar VPNs use.
+            o[0] == 127 || o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] < 32) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254) || (o[0] == 100 && o[1] >= 64 && o[1] < 128)
+        }
+        .V6(v) => {
+            if v.hi == 0 && v.lo >> 32 == 0xffff { return nearby(.V4(std.sys.Ipv4Addr.from_bits((v.lo & 0xffffffff).to_u32()))) }
+            let first = v.hi >> 48
+            (v.hi == 0 && v.lo == 1) || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+/// Addresses a phone could use, best first.
+pub fn phone_addresses() -> Vec<str> needs { Host } {
+    let found: Vec<(bool, u32)> = []
+    for l in items_of(json_of(["ip", "-j", "addr", "show", "up"])) {
+        let name = text_in(l, "ifname")
+        if name == "lo" || name.starts_with("veth") || name.starts_with("docker") || name.starts_with("br-") { continue }
+        for a in items_of(sub(l, "addr_info")) {
+            if text_in(a, "family") != "inet" { continue }
+            let ip = try { std.sys.Ipv4Addr.parse(text_in(a, "local"))? } catch { std.Malformed { .. } => continue }
+            if nearby(.V4(ip)) { found.push((!exists("/sys/class/net/$name/device"), ip.bits())) }
+        }
+    }
+    found.sort_by { a, b => if a.0 != b.0 { if b.0 { .Less } else { .Greater } } else { (a.1).cmp(b.1) } }
+    found.map { x => std.sys.Ipv4Addr.from_bits(x.1).text() }
+}
+
+// ---------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------
+
+/// Writes a file that only this user may read.
+fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent(path) is .Some(d) { std.sys.Fs.make_dir_all(d)? }
+    let fresh = "$path.new"
+    discard(fresh)
+    let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .CreateNew, 0o600)?
+    let wrote = try std.sys.Fs.write_all(f, bytes)
+    std.sys.Fs.close_quiet(move f)
+    if wrote is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(fresh, path)?
+}
+
+fn devices_path(vars: Vars) -> str { join(vars.config(), "paired-devices.json") }
+
+pub fn load_devices(vars: Vars) -> Vec<Paired> needs { std.sys.Fs } {
+    let .Some(text) = read(devices_path(vars)) else { return [] }
+    try { std.json.decode<Vec<Paired>>(text)? } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn save_devices(vars: Vars, d: Vec<Paired>) needs { std.sys.Fs } { let _ = try write_private(devices_path(vars), pretty(std.json.encode(d))) }
+
+/// One certificate for good, so a phone only has to trust it once.
+fn identity(vars: Vars) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs, Secure } fails { Failure } {
+    let (cert_path, key_path) = (join(vars.config(), "remote-cert.der"), join(vars.config(), "remote-key.der"))
+    let (cert, key) = (try std.sys.Fs.read(cert_path), try std.sys.Fs.read(key_path))
+    if cert is .Ok(c) { if key is .Ok(k) { return (c.view_of().to_vec(), k.view_of().to_vec()) } }
+    let (c, k) = Secure.identity(CERT_HOST)?
+    try {
+        write_private(key_path, k)?
+        write_private(cert_path, c)?
+    } catch { e => fail Failure.io("Couldn't save the certificate", e) }
+    (c, k)
+}
+
+/// What to compare with the browser to be sure that nobody is in between.
+fn fingerprint_of(cert: [u8]) -> str {
+    let h = std.crypto.sha256(cert)
+    let parts: Vec<str> = []
+    for i in 0u64..32 { parts.push(std.enc.hex_str_in(h[i..i + 1], .Upper)) }
+    std.text.join(parts, ":")
+}
+
+struct Visitor { fd: i32, conn: u64, inbox: Vec<u8> = [], out: Vec<u8> = [], since: u64, heard: u64, asked: u64 = 0, over: bool = false }
+
+/// Serves until the desk says stop. One thread looks after everybody: an answer takes no time.
+pub fn serve_phones(vars: Vars, port: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Secure } {
+    let r = try serving(vars, port, desk)
+    std.sync.Shared.with_mutex(desk, { mut d =>
+        d.serving = false
+        d.pairing = .None
+        if r is .Err(e) { d.error = e.message.clone(); d.on = false }
+    })
+}
+
+fn serving(vars: Vars, port: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Secure } fails { Failure } {
+    let (cert, key) = identity(vars)?
+    let s = Secure.setup(cert, key)?
+    defer Secure.finish(s)
+    let (listener, real) = try { Secure.listen(port)? } catch { std.os.Errno { code } => fail Failure { message: "Couldn't use port $port: ${port_trouble(code)}" } }
+    defer Secure.hang_up(listener)
+    let page = read(join(share_dir(), "remote.html")) ?? ""
+    std.sync.Shared.with_mutex(desk, { mut d => { d.port = real; d.fingerprint = fingerprint_of(cert) } })
+    let visitors: Vec<Visitor> = []
+    let chunk = std.Vec.zeroed_u8(4096)
+    loop {
+        if !std.sync.Shared.with_mutex(desk, { mut d => d.on }) { break }
+        let files: Vec<i32> = [listener]
+        for v in visitors { files.push(v.fd) }
+        // An answer that didn't fit goes out in parts.
+        let waiting = visitors.any { v => !v.out.is_empty() }
+        let ready = Secure.wait(files, if waiting { 20 } else { 500 })
+        let now_ns = std.sys.Clock.now()
+        for i in 0..visitors.len() {
+            let v = std.mem.replace(mut visitors[i], Visitor { fd: -1, conn: 0, since: 0, heard: 0 })
+            if ready & (2 << i) != 0 { v.listen_to(s, mut chunk, now_ns) }
+            while !v.over && v.out.is_empty() {
+                match read_request(v.inbox) {
+                    .More => break
+                    .Bad => v.over = true
+                    .Got { request, used } => {
+                        v.inbox = v.inbox.view_range(used, v.inbox.len()).to_vec()
+                        v.asked = 0
+                        let (a, devices) = std.sync.Shared.with_mutex(desk, { mut d =>
+                            let before = d.devices.len()
+                            let a = d.answer(request, page, now_ns, now())
+                            let all: Option<Vec<Paired>> = if d.devices.len() != before { .Some(d.devices.clone()) } else { .None }
+                            (a, all)
+                        })
+                        if devices is .Some(x) { save_devices(vars, x) }
+                        v.out = a.bytes()
+                        v.speak(s)
+                        // Phones keep one connection open and ask again every second or two.
+                        if now_ns - v.since > 600 * SECOND { v.over = true }
+                    }
+                }
+            }
+            if !v.out.is_empty() { v.speak(s) }
+            if now_ns > v.heard + 10 * SECOND || (v.asked != 0 && now_ns > v.asked + 20 * SECOND) { v.over = true }
+            visitors[i] = v
+        }
+        let i = 0u64
+        while i < visitors.len() {
+            if visitors[i].over { visitors[i].leave(s); let _ = visitors.try_remove(i) } else { i += 1 }
+        }
+        if ready & 1 != 0 {
+            while Secure.accept(listener) is .Some((fd, ip)) {
+                if !nearby(ip) || visitors.len() >= MAX_CLIENTS { Secure.hang_up(fd); continue }
+                let conn = Secure.begin(s, fd)
+                if conn == 0 { Secure.hang_up(fd); continue }
+                visitors.push(Visitor { fd, conn, since: now_ns, heard: now_ns })
+            }
+        }
+    }
+    for v in visitors { v.leave(s) }
+}
+
+fn port_trouble(code: i32) -> str {
+    match code { 98 => "another program uses it", 13 => "permission denied", _ => "error $code" }
+}
+
+fn Visitor.leave(v: Visitor, s: Secured) needs { Secure } {
+    Secure.end(s, v.conn)
+    Secure.hang_up(v.fd)
+}
+
+fn Visitor.listen_to(mut v: Visitor, s: Secured, mut chunk: Vec<u8>, now_ns: u64) needs { Secure } {
+    loop {
+        let n = Secure.read(s, v.conn, mut chunk)
+        if n < 0 { v.over = true; return }
+        if n == 0 { return }
+        v.heard = now_ns
+        if v.inbox.is_empty() { v.asked = now_ns }
+        for i in 0..n.to_u64() { v.inbox.push(chunk[i]) }
+        if v.inbox.len() > LIMIT + 8192 { v.over = true; return }
+    }
+}
+
+fn Visitor.speak(mut v: Visitor, s: Secured) needs { Secure } {
+    while !v.out.is_empty() {
+        let n = Secure.write(s, v.conn, v.out)
+        if n < 0 { v.over = true; return }
+        if n == 0 { return }
+        v.out = v.out.view_range(n.to_u64(), v.out.len()).to_vec()
+    }
+}

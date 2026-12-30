@@ -2,7 +2,7 @@
 
 A skin changes how the popout looks. It is a JSON file and nothing else: it can't run anything.
 
-Put your skins in `~/.config/tlig-benchmark/skins/`. A skin is either one file (`mine.json`) or a folder with a `skin.json` and its pictures. Then press the reload button in **Settings, Popout skin**. A skin with the same `id` as a built in one replaces it. If a file has a mistake, a warning sign next to the reload button says what is wrong.
+Put your skins in `~/.local/share/tlig-benchmark/skins/`. A skin is either one file (`mine.json`) or a folder with a `skin.json` and its pictures. Then press the reload button in **Settings, Popout skin**. A skin with the same `id` as a built in one replaces it. If a file has a mistake, a warning sign next to the reload button says what is wrong.
 
 The seven built in skins in [assets/skins](../assets/skins) are good starting points.
 

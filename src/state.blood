@@ -1,0 +1,857 @@
+/// What the window knows, and what happens when something in it is used.
+namespace tlig
+
+@derive(Copy, Eq, Show)
+pub enum Page {
+    Summary, Performance, Processes, AppHistory, SystemInfo, Startup, Users, Services, Recorder, Benchmarks, Power,
+    Connections, Apps, Drivers, DiskSpace, Phone, Settings,
+}
+
+pub const PAGES: [(Page, str, str); 17] = [
+    (.Summary, "Summary", I_GAUGE), (.Performance, "Performance", I_PULSE), (.Processes, "Processes", I_LIST_BULLETS),
+    (.AppHistory, "App history", I_CLOCK_COUNTER_CLOCKWISE), (.SystemInfo, "System info", I_INFO), (.Startup, "Startup apps", I_POWER),
+    (.Users, "Users", I_USERS), (.Services, "Services", I_GEAR_SIX), (.Recorder, "Flight recorder", I_RECORD),
+    (.Benchmarks, "Benchmarks", I_SPEEDOMETER), (.Power, "Power & frequency", I_LIGHTNING), (.Connections, "Connections", I_PLUGS_CONNECTED),
+    (.Apps, "Installed apps", I_SQUARES_FOUR), (.Drivers, "Drivers", I_PUZZLE_PIECE), (.DiskSpace, "Disk space", I_CHART_PIE_SLICE),
+    (.Phone, "Phone view", I_DEVICE_MOBILE), (.Settings, "Settings", I_SLIDERS_HORIZONTAL),
+]
+/// Where the tools begin in the menu.
+pub const TOOLS: u64 = 8
+
+pub fn Page.name(p: Page) -> str {
+    for (page, name, _icon) in PAGES { if page == p { return name.clone() } }
+    ""
+}
+
+pub fn page_named(name: str) -> Page {
+    for (page, title, _icon) in PAGES { if title == name { return page } }
+    .Summary
+}
+
+/// The page whose name starts with `text`, in upper or lower case.
+pub fn page_like(text: str) -> Option<Page> {
+    let want = text.lower()
+    for (page, title, _icon) in PAGES { if title.lower().starts_with(want) { return .Some(page) } }
+    .None
+}
+
+/// Pages whose graphs move.
+pub fn Page.animated(p: Page) -> bool { p is .Summary | .Performance | .Recorder | .Power }
+
+// ---------------------------------------------------------------------------
+// Work that takes a while
+// ---------------------------------------------------------------------------
+
+/// Something to change on this computer.
+pub enum Deed {
+    Lock(str)
+    SignOut(str)
+    Service { service: Service, verb: str }
+    Uninstall { source: Source, id: str }
+}
+
+@derive(Copy, Eq)
+pub enum Purpose { Recording, ScanFolder, BenchFolder }
+
+/// What another thread does for the window.
+pub enum Job {
+    Facts
+    Services
+    Startup
+    Sessions
+    Connections
+    Apps
+    Drivers
+    Icons
+    Update
+    Addresses
+    Saved
+    Skins
+    Load { path: str }
+    Pick { purpose: Purpose }
+    SaveAs { name: str, text: str }
+    ModuleInfo { name: str }
+    ServiceLog { service: Service }
+    OpenFiles { id: ProcId }
+    /// `done` is what to say when it worked.
+    Do { deed: Deed, done: str }
+    Scan { path: str }
+    Bench { options: BenchOptions, conditions: str, cpu: str }
+}
+
+/// What came out of it.
+pub enum Done {
+    Facts(Facts)
+    Services(Result<Vec<Service>, Failure>)
+    Startup(Vec<StartupApp>)
+    Sessions(Result<Vec<Session>, Failure>)
+    Connections(Vec<Connection>)
+    Apps(Result<Vec<App>, Failure>)
+    Drivers(Drivers)
+    Icons(Vec<DesktopEntry>, Vec<Picture>)
+    Update(Result<Option<str>, Failure>)
+    Addresses(Vec<str>)
+    Saved(Vec<SavedFile>)
+    Skins(Vec<Skin>, Vec<str>)
+    Loaded(Result<Recording, Failure>)
+    Picked { purpose: Purpose, path: str }
+    Exported(Result<bool, Failure>)
+    Detail { of: str, text: Result<str, Failure> }
+    OpenFiles { id: ProcId, files: Result<Vec<OpenFile>, Failure> }
+    Did { done: str, result: Result<(), Failure> }
+    Scanned(Result<Option<Scan>, Failure>, Vec<Past>)
+    Benched(Option<Report>)
+}
+
+/// A list another thread reads now and then.
+pub struct Loaded<T> { value: Option<Result<T, Failure>> = .None, at: u64 = 0, busy: bool = false }
+
+fn unread<T>() -> Loaded<T> { Loaded { value: .None, at: 0, busy: false } }
+
+/// Whether it should be read now: it never was, or it is older than `seconds`.
+fn Loaded.due<T>(mut l: Loaded<T>, now: u64, seconds: u64) -> bool {
+    if l.busy || (l.at != 0 && now - l.at < seconds * 1000000000) { return false }
+    l.busy = true
+    true
+}
+
+fn Loaded.set<T>(mut l: Loaded<T>, move v: Result<T, Failure>, now: u64) {
+    l.value = .Some(move v)
+    l.busy = false
+    l.at = std.num.max(now, 1)
+}
+
+/// Read it again as soon as it is needed.
+fn Loaded.stale<T>(mut l: Loaded<T>) { l.at = 0 }
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Mark { None, Radio(bool), Check(bool), Title, Line }
+
+pub struct MenuItem { label: str, mark: Mark = .None, does: Vec<Msg> = [] }
+
+/// A list of choices over everything else.
+pub struct Menu { x: f32, y: f32, w: f32 = 0.0, items: Vec<MenuItem>, saturation: bool = false }
+
+/// Something to confirm first.
+pub struct Question { title: str, body: str, button: str, does: Vec<Msg> }
+
+pub struct Tip { text: str, x: f32, y: f32, since: u64 = 0 }
+
+/// The edge of a column or drawer being dragged.
+pub struct Drag { what: str, from: f32, start: f32 }
+
+pub enum Msg {
+    Wake
+    Both(Vec<Msg>)
+    Resized { w: f32, h: f32, focused: bool }
+    Close
+    Quit
+    Open(Page)
+    Device(str)
+    Settings(Settings)
+    Sort { table: str, column: str, up: bool }
+    Hide { table: str, column: str }
+    Filter { list: str, text: str }
+    View { list: str, view: str }
+    /// A row was chosen. `at` is where it is and `room` how many rows are in sight.
+    Pick { list: str, id: str, at: u64, room: u64, open: bool }
+    Unpick(str)
+    Fold(str)
+    RowMenu { list: str, id: str, x: f32, y: f32 }
+    Scroll { list: str, to: f32 }
+    Slide { list: str, to: f32 }
+    Dragging(Option<Drag>)
+    Width { what: str, w: f32 }
+    Menu(Menu)
+    CloseMenu
+    Chosen(u64)
+    Tip(Option<Tip>)
+    Point(Option<(str, f32)>)
+    Ask(Question)
+    Yes
+    No
+    Dismiss(u64)
+    Say(str)
+    Complain(str)
+    Copy(str)
+    Reveal(str)
+    Link(str)
+    // Time
+    TogglePause
+    BackToLive
+    Seek(f64)
+    Speed(f32)
+    ToggleRecording
+    LoadRecording(str)
+    DeleteRecording(str)
+    Start(Job)
+    Popout
+    Saver(bool)
+    // Processes
+    Select(ProcId)
+    ToggleFiles
+    ShowInList
+    ProcessView(str)
+    Signal { name: str, ids: Vec<ProcId>, action: Action }
+    Nice { name: str, id: ProcId, nice: i32, level: str }
+    Processors { name: str, id: ProcId }
+    Processor(u64)
+    AllProcessors
+    SetProcessors(bool)
+    ClearHistory
+    Pop(PopMsg)
+    // Lists
+    ServiceDo { service: Service, verb: str }
+    RefreshApps
+    SetStartup { path: str, id: str, name: str, on: bool }
+    // Disk space
+    Folder(str)
+    Scan(str)
+    StopScan
+    Enter(Vec<str>)
+    ForgetScan(u64)
+    // Benchmarks
+    Part(Group)
+    BenchFolder(str)
+    RunBench
+    StopBench
+    ShowResult(u64)
+    CompareWith(Option<u64>)
+    DeleteResult(u64)
+    // Settings and phones
+    ReloadSkins
+    OpenSkins
+    Remote(bool)
+    Pair
+    Forget(str)
+}
+
+/// What the window can't do by itself, for whoever runs it.
+pub enum Need {
+    Job(Job)
+    Copy(str)
+    Open(str)
+    Launch(Vec<str>)
+    Fullscreen
+    StartRecording
+    StopRecording
+    StopScan
+    StopBench
+    Space
+    SaveSettings
+    SaveResults
+    SavePast
+    Remote(bool)
+    Pair
+    Forget(str)
+    Delete(str)
+    Quit
+    PopoutSkin
+    PopoutCorner
+    Run(Msg)
+}
+
+// ---------------------------------------------------------------------------
+// The state
+// ---------------------------------------------------------------------------
+
+pub struct Toast { text: str, bad: bool, since: u64, number: u64 }
+
+pub struct Replay {
+    name: str,
+    frames: Vec<Snapshot>,
+    cut_short: bool,
+    at: f64 = 0.0,
+    playing: bool = true,
+    speed: f32 = 1.0,
+    index: u64 = 0,
+}
+
+pub fn Replay.length(r: Replay) -> f64 { r.frames[r.frames.len() - 1].t - r.frames[0].t }
+
+fn Replay.step(mut r: Replay, dt: f64) {
+    let len = r.length()
+    if r.playing {
+        r.at += dt * r.speed.to_f64()
+        if r.at >= len { r.playing = false }
+    }
+    r.at = std.f64.clamp(r.at, 0.0, len)
+    r.index = index_before(r.frames, r.frames[0].t + r.at)
+}
+
+/// How a list or table is looked at.
+pub struct ListState { filter: str = "", view: str = "", chosen: str = "", scroll: f32 = 0.0, slide: f32 = 0.0 }
+
+pub struct Processors { name: str, id: ProcId, set: Vec<u64> }
+
+/// What the phone view shows about itself.
+pub struct RemoteInfo {
+    on: bool = false,
+    port: u64 = 0,
+    fingerprint: str = "",
+    code: str = "",
+    /// Seconds that the code still works.
+    left: u64 = 0,
+    devices: Vec<(str, str, f64)> = [],
+}
+
+/// The moment graphs show: the time at the right edge, how much time they show, and how long
+/// between two samples counts as a gap.
+@derive(Copy)
+pub struct Moment { end: f64, span: f64, gap: f64 }
+
+pub struct State {
+    vars: Vars,
+    /// Off in tests: nothing is read from this computer.
+    live: bool,
+    words: Words,
+    settings: Settings,
+    saved: Settings,
+    palette: Palette,
+    system: Option<Palette> = .None,
+    page: Page,
+    latest: Snapshot = Snapshot {},
+    hist: Vec<Snapshot> = [],
+    replay: Option<Replay> = .None,
+    paused: Option<f64> = .None,
+    /// The clock of the machine in nanoseconds, the time of day, and the time zone.
+    now: u64 = 1,
+    clock: f64 = 0.0,
+    zone: i64 = 0,
+    w: f32 = 1280.0,
+    h: f32 = 840.0,
+    focused: bool = true,
+    toasts: Vec<Toast> = [],
+    said: u64 = 0,
+    question: Option<Question> = .None,
+    menu: Option<Menu> = .None,
+    tip: Option<Tip> = .None,
+    point: Option<(str, f32)> = .None,
+    drag: Option<Drag> = .None,
+    widths: Map<str, f32> = Map.new(),
+    lists: Map<str, ListState> = Map.new(),
+    quitting: bool = false,
+    closing: bool = false,
+    working: u64 = 0,
+    recording: Option<(f64, u64)> = .None,
+    saver: Option<Saver> = .None,
+    history: AppHistory = AppHistory {},
+    icons: AppIcons,
+    logo: Option<ui.ImageId> = .None,
+    facts: Loaded<Facts> = unread<Facts>(),
+    services: Loaded<Vec<Service>> = unread<Vec<Service>>(),
+    startup: Loaded<Vec<StartupApp>> = unread<Vec<StartupApp>>(),
+    sessions: Loaded<Vec<Session>> = unread<Vec<Session>>(),
+    connections: Loaded<Vec<Connection>> = unread<Vec<Connection>>(),
+    apps: Loaded<Vec<App>> = unread<Vec<App>>(),
+    drivers: Loaded<Drivers> = unread<Drivers>(),
+    update: Loaded<Option<str>> = unread<Option<str>>(),
+    addresses: Loaded<Vec<str>> = unread<Vec<str>>(),
+    recordings: Loaded<Vec<SavedFile>> = unread<Vec<SavedFile>>(),
+    skins: Loaded<Vec<Skin>> = unread<Vec<Skin>>(),
+    skin_errors: Vec<str> = [],
+    /// The log of a service or the facts of a module: what it is about and what it says.
+    detail: Option<(str, Result<str, Failure>)> = .None,
+    detail_of: str = "",
+    /// Groups opened in the list of processes; in the tree, the ones closed.
+    open: Vec<str> = [],
+    /// The user that runs this program.
+    me: u32 = 0,
+    unfolded: Vec<str> = [],
+    proc: Option<ProcId> = .None,
+    show_files: bool = false,
+    files: Loaded<Vec<OpenFile>> = unread<Vec<OpenFile>>(),
+    files_of: Option<ProcId> = .None,
+    processors: Option<Processors> = .None,
+    folder: str = "",
+    scanning: Option<ScanState> = .None,
+    scan: Option<Scan> = .None,
+    scan_error: str = "",
+    /// Free and total bytes of the disk the chosen folder is on.
+    space: Option<(u64, u64)> = .None,
+    space_at: u64 = 0,
+    past: Vec<Past> = [],
+    inside: Vec<str> = [],
+    benching: Option<BenchState> = .None,
+    results: Vec<Report> = [],
+    shown: u64 = 0,
+    compare: Option<u64> = .None,
+    parts: Vec<Group> = [],
+    bench_folder: str = "",
+    remote: RemoteInfo = RemoteInfo {},
+    remote_error: str = "",
+    pop: Popout = Popout {},
+    /// The colors of menus, where they differ from the rest.
+    over: Option<Palette> = .None,
+    asks: Vec<Need> = [],
+}
+
+pub fn State.open_with(move vars: Vars, move settings: Settings, live: bool) -> State {
+    let words = Words.load(language(settings.language, vars))
+    let palette = make_palette(settings, .None)
+    let page = page_named(settings.page)
+    let folder = if live { vars.home() } else { "/home/sam" }
+    let bench_folder = if live { vars.cache() } else { "/home/sam/.cache" }
+    State { live, words, saved: settings.clone(), settings: move settings, palette, page, folder, bench_folder, icons: AppIcons {}, parts: [g for g in GROUPS], vars: move vars }
+}
+
+/// Changes the recording being replayed, if there is one.
+fn State.with_replay(mut a: State, change: (mut Replay) -> ()) {
+    let .Some(r) = std.mem.take(mut a.replay) else { return }
+    change(mut r)
+    a.replay = .Some(r)
+}
+
+pub fn State.t(a: State, key: str) -> str { a.words.t(key) }
+
+pub fn State.say(mut a: State, text: str) { a.toast(text, false) }
+pub fn State.fail(mut a: State, text: str) { a.toast(text, true) }
+
+fn State.toast(mut a: State, text: str, bad: bool) {
+    a.said += 1
+    a.toasts.push(Toast { text: text.clone(), bad, since: a.now, number: a.said })
+}
+
+pub fn State.list(a: State, name: str) -> ListState { a.lists.get_cloned_str(name) ?? ListState {} }
+
+fn State.set_list(mut a: State, name: str, move l: ListState) { let _ = a.lists.put(name.clone(), move l) }
+
+/// The view chosen on a page, or the usual one.
+pub fn State.view(a: State, name: str, usual: str) -> str {
+    let v = a.list(name).view
+    if v.is_empty() { usual.clone() } else { v }
+}
+
+fn State.start(mut a: State, move j: Job) { a.asks.push(.Job(move j)) }
+
+pub fn State.facts_now(a: State) -> Option<Facts> { if a.facts.value is .Some(.Ok(f)) { .Some(f.clone()) } else { .None } }
+
+/// The model of the processor, as far as it is known.
+pub fn State.processor(a: State) -> str { if a.facts.value is .Some(.Ok(f)) { f.cpu.model.clone() } else { "" } }
+
+pub fn State.playing(a: State) -> bool { if a.replay is .Some(r) { r.playing } else { a.paused is .None } }
+
+/// Whether the picture changes by itself.
+pub fn State.moving(a: State) -> bool {
+    if a.saver is .Some(_) { return true }
+    if a.replay is .Some(r) { return r.playing }
+    a.paused is .None && a.page.animated()
+}
+
+/// Milliseconds until the next picture: hardly any are drawn when nobody can see them.
+pub fn State.pace(a: State) -> u64 {
+    if !a.moving() { return 1000 }
+    // Long graphs move less than a pixel per frame.
+    if a.saver is .None && a.replay is .None && a.settings.history_s >= 600 { return 250 }
+    let fps = std.num.max(a.settings.frame_rate.to_u64(), 1)
+    1000 / (if a.focused { fps } else { std.num.min(fps, 15) })
+}
+
+/// The last frame that is not after `t`.
+pub fn index_before(frames: Vec<Snapshot>, t: f64) -> u64 {
+    let (low, high) = (0u64, frames.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if frames[mid].t <= t { low = mid + 1 } else { high = mid }
+    }
+    if low > 0 { low - 1 } else { 0 }
+}
+
+/// The readings graphs are drawn from, live or replayed.
+pub fn State.frames(a: State) -> view Vec<Snapshot> from { a } { if a.replay is .Some(r) { r.frames } else { a.hist } }
+
+/// The readings that numbers are taken from.
+pub fn State.shown(a: State) -> view Snapshot from { a } {
+    if a.replay is .Some(r) { return r.frames[r.index] }
+    if a.paused is .Some(end) { if !a.hist.is_empty() { return a.hist[index_before(a.hist, end)] } }
+    a.latest
+}
+
+/// What graphs should show right now.
+pub fn State.moment(a: State) -> Moment {
+    let span = a.settings.history_s.to_f64()
+    let every = a.settings.interval_ms.to_f64() / 1000.0
+    if a.replay is .Some(r) {
+        let most = 0.5f64
+        for i in 1..std.num.max(r.frames.len(), 1) {
+            let d = r.frames[i].t - r.frames[i - 1].t
+            if d < 15.0 && d > most { most = d }
+        }
+        return Moment { end: r.frames[0].t + r.at, span, gap: most * 3.0 }
+    }
+    if a.paused is .Some(end) { return Moment { end, span, gap: every * 3.0 } }
+    // One sample behind, so the line slides in smoothly instead of jumping.
+    let behind = if a.live { std.f64.clamp(a.clock - a.latest.t, 0.0, every * 2.0) } else { every }
+    Moment { end: a.latest.t - every + behind, span, gap: every * 3.0 }
+}
+
+/// New readings from the sampling thread.
+pub fn State.measured(mut a: State, move latest: Snapshot, move fresh: Vec<Snapshot>) {
+    a.history.add(latest)
+    a.latest = move latest
+    a.hist.append_move(move fresh)
+    // Dropping some at a time is cheaper than one with every sample.
+    if a.hist.len() > HISTORY + 120 { a.hist = a.hist[a.hist.len() - HISTORY..a.hist.len()].to_vec() }
+}
+
+/// Recolors the window after the theme or the settings changed.
+pub fn State.recolor(mut a: State) { a.palette = make_palette(a.settings, a.system) }
+
+/// What the page in sight needs, and everything that depends on time.
+pub fn State.tick(mut a: State, now: u64, clock: f64) {
+    let dt = std.f64.min((now - std.num.min(a.now, now)).to_f64() / 1000000000.0, 0.5)
+    a.now = now
+    a.clock = clock
+    a.toasts = a.toasts.filter { x => now - std.num.min(x.since, now) < (if x.bad { 12 } else { 5 }) * 1000000000 }
+    a.with_replay { mut r => r.step(dt) }
+    if std.mem.take(mut a.saver) is .Some(old) {
+        let s = old.clone()
+        s.step(a.latest, std.f64.min(dt, 0.1).to_f32())
+        a.saver = .Some(s)
+    }
+    if !a.live { return }
+    if a.icons.due(now) { a.start(.Icons) }
+    match a.page {
+        .Performance => { if a.facts.due(now, 30) { a.start(.Facts) } }
+        .SystemInfo => { if a.facts.due(now, 60) { a.start(.Facts) } }
+        .Startup => { if a.startup.due(now, 20) { a.start(.Startup) } }
+        .Users => { if a.sessions.due(now, 10) { a.start(.Sessions) } }
+        .Services => { if a.services.due(now, 10) { a.start(.Services) } }
+        .Connections => { if a.connections.due(now, 3) { a.start(.Connections) } }
+        .Apps => { if a.apps.due(now, 300) { a.start(.Apps) } }
+        .Drivers => { if a.drivers.due(now, 60) { a.start(.Drivers) } }
+        .Recorder => { if a.recordings.due(now, 3600) { a.start(.Saved) } }
+        .DiskSpace => { if now - a.space_at > 1000000000 { a.space_at = now; a.asks.push(.Space) } }
+        .Phone => { if a.remote.on && a.addresses.due(now, 10) { a.start(.Addresses) } }
+        .Settings => { if a.skins.due(now, 3600) { a.start(.Skins) } }
+        .Processes => {
+            if a.show_files {
+                if a.proc is .Some(id) {
+                    if a.files_of != .Some(id) { a.files = unread<Vec<OpenFile>>(); a.files_of = .Some(id) }
+                    if a.files.due(now, 2) { a.start(.OpenFiles { id }) }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Takes in what another thread found out.
+pub fn State.finished(mut a: State, move d: Done) {
+    let now = a.now
+    match move d {
+        .Facts(f) => a.facts.set(.Ok(move f), now)
+        .Services(r) => a.services.set(move r, now)
+        .Startup(v) => a.startup.set(.Ok(move v), now)
+        .Sessions(r) => a.sessions.set(move r, now)
+        .Connections(v) => a.connections.set(.Ok(move v), now)
+        .Apps(r) => a.apps.set(move r, now)
+        .Drivers(v) => a.drivers.set(.Ok(move v), now)
+        .Icons(entries, pictures) => a.icons.take(move entries, move pictures)
+        .Update(r) => {
+            if r is .Ok(.Some(v)) && !(a.page is .Settings) { a.say("Version $v is available. See Settings.") }
+            a.update.set(move r, now)
+        }
+        .Addresses(v) => a.addresses.set(.Ok(move v), now)
+        .Saved(v) => a.recordings.set(.Ok(move v), now)
+        .Skins(v, errors) => {
+            a.skins.set(.Ok(move v), now)
+            a.skin_errors = move errors
+        }
+        .Loaded(.Ok(r)) => {
+            a.working -= 1
+            let name = last_part(r.path)
+            if name.ends_with(".$EXTENSION") { name = name[0..name.len - EXTENSION.len - 1].clone() }
+            a.paused = .None
+            a.replay = .Some(Replay { name, cut_short: r.cut_short, frames: r.frames.clone() })
+            if !(a.page is .Summary | .Performance | .Power) { a.update(.Open(.Recorder)) }
+        }
+        .Loaded(.Err(e)) => { a.working -= 1; a.fail(e.message) }
+        .Picked { purpose, path } => {
+            if path.is_empty() { return }
+            match purpose {
+                .Recording => a.update(.LoadRecording(path))
+                .ScanFolder => a.update(.Scan(path))
+                .BenchFolder => a.bench_folder = path
+            }
+        }
+        .Exported(.Ok(true)) => a.say("Results saved")
+        .Exported(.Ok(false)) => {}
+        .Exported(.Err(e)) => a.fail(e.message)
+        .Detail { of, text } => a.detail = .Some((move of, move text))
+        .OpenFiles { id, files } => { if a.files_of == .Some(id) { a.files.set(move files, now) } }
+        .Did { done, result } => {
+            a.working -= 1
+            // Something was changed: read the lists again.
+            a.services.stale()
+            a.startup.stale()
+            a.sessions.stale()
+            a.apps.stale()
+            if result is .Err(e) { a.fail(e.message) } else { a.say(done) }
+            let l = a.list("services")
+            if a.page is .Services && !l.chosen.is_empty() { a.look_into("services", l.chosen) }
+        }
+        .Scanned(.Ok(.Some(s)), past) => {
+            a.scanning = .None
+            a.past = move past
+            a.inside = []
+            a.update(.View { list: "disk", view: "Folders" })
+            a.scan = .Some(move s)
+        }
+        .Scanned(.Ok(.None), _past) => a.scanning = .None
+        .Scanned(.Err(e), _past) => {
+            a.scanning = .None
+            a.scan_error = e.message.clone()
+        }
+        .Benched(r) => {
+            a.benching = .None
+            let .Some(report) = move r else { return }
+            let rest = std.mem.take(mut a.results)
+            a.results.push(move report)
+            a.results.append_move(move rest)
+            if a.results.len() > 100 { a.results.truncate(100) }
+            a.shown = 0
+            a.compare = .None
+            a.save_results()
+        }
+    }
+}
+
+fn State.save_results(mut a: State) { a.asks.push(.SaveResults) }
+
+fn State.toggle_part(mut a: State, g: Group) {
+    if a.parts.contains(g) { a.parts = a.parts.filter { x => x != g } } else { a.parts.push(g) }
+}
+
+/// Does what a message says. What needs the computer goes to `asks`.
+pub fn State.update(mut a: State, move m: Msg) {
+    match move m {
+        .Wake => {}
+        .Both(all) => { for x in all { a.update(x.clone()) } }
+        .Resized { w, h, focused } => { a.w = w; a.h = h; a.focused = focused }
+        .Close => a.closing = true
+        .Quit => { a.closing = true; a.quitting = true }
+        .Open(p) => {
+            a.page = p
+            a.tip = .None
+            a.point = .None
+            a.settings.page = p.name()
+        }
+        .Device(d) => {
+            a.settings.device = move d
+            a.update(.Open(.Performance))
+        }
+        .Settings(s) => {
+            let spoken = s.language != a.settings.language
+            a.settings = move s
+            if spoken { a.words = Words.load(language(a.settings.language, a.vars)) }
+            a.recolor()
+        }
+        .Sort { table, column, up } => { let _ = a.settings.sort.put(table, Pair { a: column, b: up }) }
+        .Hide { table, column } => {
+            let hidden = a.settings.hidden.get_cloned_str(table) ?? []
+            if hidden.contains(column.clone()) { hidden = hidden.filter { x => x != column } } else { hidden.push(column) }
+            let _ = a.settings.hidden.put(table, hidden)
+        }
+        .Filter { list, text } => { let l = a.list(list); l.filter = move text; l.scroll = 0.0; a.set_list(list, l) }
+        .View { list, view } => { let l = a.list(list); l.view = move view; l.scroll = 0.0; a.set_list(list, l) }
+        .Pick { list, id, at, room, open } => {
+            let l = a.list(list)
+            // Keep the row in sight.
+            let row = at.to_f32()
+            if row < l.scroll { l.scroll = row }
+            if room > 0 && row > l.scroll + (room - 1).to_f32() { l.scroll = row - (room - 1).to_f32() }
+            l.chosen = id.clone()
+            a.set_list(list, l)
+            if list == "processes" { a.pick_process(id, open) }
+            if list == "startup" && open { a.toggle_startup(id) }
+            if list == "services" || list == "modules" { a.look_into(list, id) }
+        }
+        .RowMenu { list, id, x, y } => {
+            let items = a.row_menu(list, id)
+            if !items.is_empty() { a.menu = .Some(Menu { x, y, items }) }
+        }
+        .Fold(key) => { if a.unfolded.contains(key.clone()) { a.unfolded = a.unfolded.filter { x => x != key } } else { a.unfolded.push(key) } }
+        .Unpick(list) => {
+            let l = a.list(list)
+            l.chosen = ""
+            a.set_list(list, l)
+            if list == "processes" { a.proc = .None }
+        }
+        .Scroll { list, to } => { let l = a.list(list); l.scroll = to; a.set_list(list, l); a.tip = .None }
+        .Slide { list, to } => { let l = a.list(list); l.slide = to; a.set_list(list, l) }
+        .Dragging(d) => a.drag = move d
+        .Width { what, w } => { let _ = a.widths.put(move what, w) }
+        .Menu(m) => { a.menu = .Some(move m); a.tip = .None }
+        .CloseMenu => a.menu = .None
+        .Chosen(i) => {
+            let .Some(menu) = std.mem.take(mut a.menu) else { return }
+            if i < menu.items.len() { for x in menu.items[i].does { a.update(x.clone()) } }
+        }
+        .Tip(t) => {
+            a.tip = if t is .Some(x) { .Some(Tip { text: x.text.clone(), x: x.x, y: x.y, since: a.now }) } else { .None }
+        }
+        .Point(p) => a.point = move p
+        .Ask(q) => a.question = .Some(move q)
+        .Yes => {
+            let .Some(q) = std.mem.take(mut a.question) else { return }
+            for x in q.does { a.update(x.clone()) }
+        }
+        .No => { a.question = .None; a.processors = .None }
+        .Dismiss(n) => a.toasts = a.toasts.filter { x => x.number != n }
+        .Say(s) => a.say(s)
+        .Complain(s) => a.fail(s)
+        .Copy(s) => { a.asks.push(.Copy(move s)); a.say("Copied") }
+        .Reveal(path) => a.asks.push(.Open(parent(path) ?? "/"))
+        .Link(url) => a.asks.push(.Open(move url))
+        .TogglePause => {
+            if a.replay is .Some(_) {
+                a.with_replay { mut r =>
+                    if !r.playing && (r.index + 1 >= r.frames.len() || r.at >= r.length()) { r.at = 0.0 }
+                    r.playing = !r.playing
+                }
+            } else { a.paused = if a.paused is .Some(_) { .None } else { .Some(a.latest.t) } }
+        }
+        .BackToLive => { a.replay = .None; a.paused = .None }
+        .Seek(at) => a.with_replay { mut r =>
+            r.at = std.f64.clamp(at, 0.0, r.length())
+            r.playing = false
+            r.step(0.0)
+        }
+        .Speed(x) => a.with_replay { mut r => r.speed = x }
+        .ToggleRecording => { a.tip = .None; a.asks.push(if a.recording is .Some(_) { .StopRecording } else { .StartRecording }) }
+        .LoadRecording(path) => { a.working += 1; a.start(.Load { path: move path }) }
+        .DeleteRecording(path) => { a.asks.push(.Delete(move path)); a.recordings.stale() }
+        .Start(j) => {
+            if j is .Do { .. } { a.working += 1 }
+            if j is .Update { a.update.busy = true }
+            a.start(move j)
+        }
+        .Popout => { a.asks.push(.SaveSettings); a.asks.push(.Launch(["--popout"])) }
+        .Saver(on) => {
+            if on == (a.saver is .Some(_)) { return }
+            a.saver = if on { .Some(Saver {}) } else { .None }
+            a.asks.push(.Fullscreen)
+        }
+        .Select(id) => {
+            a.proc = .Some(id)
+            a.show_files = false
+            a.update(.Open(.Processes))
+        }
+        .Pop(m) => a.pop_update(m)
+        .ServiceDo { service, verb } => {
+            a.detail = .None
+            a.detail_of = ""
+            let done = "${service.name}: $verb done"
+            a.update(.Start(.Do { deed: .Service { service, verb }, done }))
+        }
+        .RefreshApps => a.apps.stale()
+        .ToggleFiles => a.show_files = !a.show_files
+        .ShowInList => {
+            a.settings.process_view = "List"
+            a.update(.Filter { list: "processes", text: "" })
+        }
+        .ProcessView(view) => { a.settings.process_view = move view; a.open = [] }
+        .Processor(n) => {
+            let .Some(p) = std.mem.take(mut a.processors) else { return }
+            if p.set.contains(n) { p.set = p.set.filter { x => x != n } } else { p.set.push(n) }
+            a.processors = .Some(p)
+        }
+        .AllProcessors => {
+            let .Some(p) = std.mem.take(mut a.processors) else { return }
+            a.processors = .Some(Processors { name: p.name, id: p.id, set: std.Vec.from_fn(a.latest.cpu.cores.len()) { i => i } })
+        }
+        .ClearHistory => a.history = AppHistory { since: a.clock, last: a.history.last }
+        .Folder(s) => { a.folder = move s; a.space_at = 0 }
+        .Scan(path) => {
+            if a.scanning is .Some(_) { return }
+            a.folder = path.clone()
+            a.scan_error = ""
+            a.scanning = .Some(ScanState {})
+            a.start(.Scan { path: path.trim() })
+        }
+        .StopScan => a.asks.push(.StopScan)
+        .Enter(path) => { a.inside = move path; a.tip = .None }
+        .ForgetScan(i) => {
+            let _ = a.past.try_remove(i)
+            a.asks.push(.SavePast)
+        }
+        .Part(g) => a.toggle_part(g)
+        .BenchFolder(s) => a.bench_folder = move s
+        .RunBench => {
+            if a.benching is .Some(_) || a.parts.is_empty() { return }
+            a.benching = .Some(BenchState {})
+            a.start(.Bench {
+                options: BenchOptions { groups: a.parts.clone(), folder: a.bench_folder.trim() }
+                conditions: conditions(a.latest)
+                cpu: a.processor()
+            })
+        }
+        .StopBench => a.asks.push(.StopBench)
+        .ShowResult(i) => { a.shown = i; if a.compare == .Some(i) { a.compare = .None } }
+        .CompareWith(i) => a.compare = i
+        .DeleteResult(i) => {
+            let _ = a.results.try_remove(i)
+            a.shown = 0
+            a.compare = .None
+            a.save_results()
+        }
+        .ReloadSkins => a.skins.stale()
+        .OpenSkins => a.asks.push(.Open(a.vars.skins()))
+        .Remote(on) => { a.settings.remote = on; a.remote_error = ""; a.asks.push(.Remote(on)) }
+        .Pair => { a.asks.push(.Pair); a.addresses.stale() }
+        .Forget(key) => a.asks.push(.Forget(move key))
+        // These act on this computer right away.
+        .Signal { name, ids, action } => a.asks.push(.Run(.Signal { name, ids, action }))
+        .Nice { name, id, nice, level } => a.asks.push(.Run(.Nice { name, id, nice, level }))
+        .Processors { name, id } => a.asks.push(.Run(.Processors { name, id }))
+        .SetProcessors(ok) => a.asks.push(.Run(.SetProcessors(ok)))
+        .SetStartup { path, id, name, on } => { a.asks.push(.Run(.SetStartup { path, id, name, on })); a.startup.stale() }
+    }
+}
+
+/// The id of a row in the list of processes: `pid:start`, or `app:` and the group for an app.
+pub fn proc_of(row: str) -> Option<ProcId> {
+    let .Some((pid, start)) = cut(row, ":") else { return .None }
+    let .Some(p) = parse_number(pid) else { return .None }
+    .Some(ProcId { pid: p.to_i32(), start: parse_number(start) ?? 0 })
+}
+
+pub fn proc_row(id: ProcId) -> str { "${id.pid}:${id.start}" }
+
+fn State.pick_process(mut a: State, row: str, open: bool) {
+    // An app's row also names its group: `pid:start` and the group after a bar.
+    let (id, group) = cut(row, "|") ?? (row.clone(), row.clone())
+    if open { if a.open.contains(group.clone()) { a.open = a.open.filter { x => x != group } } else { a.open.push(group) } }
+    if proc_of(id) is .Some(p) {
+        if a.proc != .Some(p) { a.show_files = false }
+        a.proc = .Some(p)
+    }
+}
+
+/// Asks for the log of a service or the facts of a module.
+fn State.look_into(mut a: State, list: str, id: str) {
+    if a.detail_of == id || !a.live { return }
+    a.detail_of = id.clone()
+    a.detail = .None
+    if list == "modules" { a.start(.ModuleInfo { name: id.clone() }); return }
+    if a.services.value is .Some(.Ok(all)) {
+        for s in all { if s.row() == id { a.asks.push(.Job(.ServiceLog { service: s.clone() })); break } }
+    }
+}
+
+pub fn Service.row(s: Service) -> str { "${if s.user { "user:" } else { "" }}${s.name}" }
+
+/// Everything about the machine's state that moves results.
+pub fn conditions(s: Snapshot) -> str {
+    let v: Vec<str> = []
+    if s.power.profile is .Some(x) { v.push("$x profile") }
+    if s.power.governor is .Some(x) { v.push("$x governor") }
+    if s.power.on_ac == .Some(false) { v.push("on battery") }
+    if s.hotspot() is .Some(t) { v.push("${fixed(t.to_f64(), 0)} °C at start") }
+    std.text.join(v, ", ")
+}

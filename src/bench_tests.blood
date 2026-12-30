@@ -1,0 +1,73 @@
+namespace tlig
+
+fn energy(b: [[f64; 7]; 5]) -> f64 {
+    let e = 0.0f64
+    for i in 0..5 {
+        e += 0.5 * b[i][6] * (b[i][3] * b[i][3] + b[i][4] * b[i][4] + b[i][5] * b[i][5])
+        for j in i + 1..5 {
+            let x = b[i][0] - b[j][0]
+            let y = b[i][1] - b[j][1]
+            let z = b[i][2] - b[j][2]
+            e -= b[i][6] * b[j][6] / std.f64.sqrt(x * x + y * y + z * z)
+        }
+    }
+    e
+}
+
+test "workloads compute the right answer" {
+    let small = std.Vec.zeroed_u8(50)
+    assert primes(mut small) == 25
+    let large = std.Vec.zeroed_u8(500000)
+    assert primes(mut large) == 78498
+    let b = bodies()
+    let before = energy(b)
+    for _ in 0..10000 { nbody(mut b) }
+    let off = (energy(b) - before) / before
+    assert off < 0.001 && off > -0.001
+}
+
+fn measured(id: str, v: f64) -> Measurement { Measurement { id: id.clone(), value: .Some(v) } }
+
+test "scoring" {
+    assert measured("mem.read", 80.0).score() == .Some(2000.0)
+    // Half the latency is twice the score.
+    assert measured("mem.latency", 66.5).score() == .Some(2000.0)
+    // Results saved by the releases written in Rust keep their score.
+    assert measured("cpu1.zip", 23.0).score() == .Some(1000.0)
+    let r = Report { results: [measured("mem.read", 80.0), measured("mem.latency", 266.0)] }
+    let g = r.group_score(.Memory) ?? 0.0
+    assert g > 999.99 && g < 1000.01
+    assert r.total() is .None
+    r.results = [measured(t.id, t.reference) for t in TESTS]
+    let all = r.total() ?? 0.0
+    assert all > 999.99 && all < 1000.01
+    let m = Measurement { id: "mem.read" }
+    summarize(mut m, [3.0, 1.0, 2.0])
+    assert m.value == .Some(2.0)
+    let none = Measurement { id: "mem.read" }
+    summarize(mut none, [])
+    assert none.score() is .None
+}
+
+test "quick run of everything" {
+    let folder = "/tmp/tlig-bench-test"
+    provide { std.sys.Host, std.Unsafe } { provide { Raw, Nvml, Wgpu, RawDisk, std.tasks.PoolTasks } { provide { Kernel.Live, Compute.Live, DiskAccess.Live(direct_flag()) } {
+        let state = std.sync.Shared.new_mutex(BenchState {})
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let groups: Vec<Group> = [.CpuSingle, .CpuMulti, .Memory, .Disk, .Gpu]
+        let o = BenchOptions { groups, folder: folder.clone(), disk_bytes: 33554432, round: 20000000, rounds: 2 }
+        let first = run_bench(o, state, stop)
+        stop.with { a => a.store(1, .Relaxed) }
+        let second = run_bench(o, state, stop)
+        std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.release_atomic(move stop)
+        let left = names_in(folder).len()
+        let _ = try std.sys.Fs.remove(folder)
+        assert left == 0
+        assert second is .None
+        let .Some(r) = first else { assert false; return }
+        assert r.results.len() == TESTS.len
+        for m in r.results { if !m.id.starts_with("gpu") { assert (m.value ?? 0.0) > 0.0 } }
+        assert r.csv().lines().len() == TESTS.len + 1
+    } } }
+}

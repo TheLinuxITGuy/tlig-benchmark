@@ -1,0 +1,99 @@
+/// What the window asks of the desktop: letting the user choose a file or folder, in the
+/// desktop's own window for that.
+namespace tlig
+
+pub bundle BusHost = { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix, Wire }
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+
+@derive(Copy, Eq)
+pub enum Chooser { OpenRecording, OpenFolder, SaveFile }
+
+/// The hidden option that runs only the window for choosing. Talking to the desktop's message bus
+/// happens in a process of its own, because its connection can't be used by several threads.
+pub const CHOOSE_FLAG: str = "--choose"
+
+/// Prints what was chosen.
+pub fn choose_main(vars: Vars, what: str, name: str) needs { BusHost } fails { Failure } {
+    say(choose_path(vars, match what { "recording" => .OpenRecording, "folder" => .OpenFolder, _ => .SaveFile }, name)?)
+}
+
+/// Runs that process and waits for its answer.
+pub fn choose(what: Chooser, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let word = match what { .OpenRecording => "recording", .OpenFolder => "folder", .SaveFile => "save" }
+    run([link_to("/proc/self/exe") ?? BIN, CHOOSE_FLAG, word, name.clone()])?.trim_matches("\n").clone()
+}
+
+/// Lets the user choose. Returns an empty path if they chose nothing.
+pub fn choose_path(vars: Vars, what: Chooser, name: str) -> str needs { BusHost } fails { Failure } {
+    try { choose_with_portal(vars, what, name)? } catch {
+        Failure { .. } | CallError.Stopped | CallError.Refused { .. } | CallError.Broken { .. } => choose_with_program(vars, what, name)?
+    }
+}
+
+fn start_folder(vars: Vars, what: Chooser) -> str { if what is .OpenRecording { vars.recordings() } else { vars.home() } }
+fn heading_of(what: Chooser) -> str { match what { .OpenRecording => "Open recording", .OpenFolder => "Choose a folder", .SaveFile => "Save the results" } }
+
+fn choose_with_portal(vars: Vars, what: Chooser, name: str) -> str needs { BusHost } fails { Failure, CallError } {
+    let bus = session_bus(vars)?
+    defer bus.close()
+    // The answer comes as a signal. Its sender and path are ours, so nothing else can match.
+    bus.watch("type='signal',sender='$PORTAL',interface='org.freedesktop.portal.Request',member='Response'")?
+    let folder = start_folder(vars, what).into_bytes().into_vec()
+    folder.push(0)
+    let extra: Vec<(str, str, Value)> = [("handle_token", "s", Value.Text("tlig_benchmark")), ("current_folder", "ay", Value.Bytes(folder))]
+    if what is .OpenRecording {
+        let filter = Value.Group([Value.Text("Recordings"), Value.List([Value.Group([Value.Number(0), Value.Text("*.$EXTENSION")])])])
+        extra.push(("filters", "a(sa(us))", Value.List([filter])))
+    }
+    if what is .OpenFolder { extra.push(("directory", "b", Value.Bool(true))) }
+    if what is .SaveFile { extra.push(("current_name", "s", Value.Text(name.clone()))) }
+    let request = bus.call(Method {
+        destination: PORTAL
+        path: PORTAL_PATH
+        interface: "org.freedesktop.portal.FileChooser"
+        member: if what is .SaveFile { "SaveFile" } else { "OpenFile" }
+        sig: "ssa{sv}"
+        body: [Value.Text(""), Value.Text(heading_of(what)), options(extra)]
+        timeout_ms: .Some(25_000)
+    }, .None)?
+    let handle = if request.is_empty() { "" } else { request[0].text() }
+    loop {
+        let m = bus.signal(.None)?
+        if m.path != handle || m.body.len() != 2 { continue }
+        if m.body[0].number() != 0 { return "" }
+        for (key, value) in m.body[1].entries() {
+            if key == "uris" { for uri in value.items() { if path_of(uri.text()) is .Some(path) { return path } } }
+        }
+        return ""
+    }
+}
+
+/// With a program, for desktops without a portal.
+fn choose_with_program(vars: Vars, what: Chooser, name: str) -> str needs { BusHost } fails { Failure } {
+    let folder = start_folder(vars, what)
+    let title = heading_of(what)
+    let argv: Vec<str> = if vars.has_cmd("zenity") {
+        let v: Vec<str> = ["zenity", "--file-selection", "--title=$title", "--filename=$folder/$name"]
+        if what is .OpenRecording { v.push("--file-filter=Recordings | *.$EXTENSION") }
+        if what is .OpenFolder { v.push("--directory") }
+        if what is .SaveFile { v.push("--save") }
+        v
+    } else if vars.has_cmd("kdialog") {
+        match what {
+            .OpenRecording => ["kdialog", "--title", title.clone(), "--getopenfilename", folder.clone(), "Recordings (*.$EXTENSION)"]
+            .OpenFolder => ["kdialog", "--title", title.clone(), "--getexistingdirectory", folder.clone()]
+            .SaveFile => ["kdialog", "--title", title.clone(), "--getsavefilename", "$folder/$name"]
+        }
+    } else { fail Failure { message: "Install a desktop portal or zenity to choose a file here." } }
+    (capture(argv) ?? "").trim_matches("\n").clone()
+}
+
+/// The path that a `file://` address stands for.
+pub fn path_of(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    // There may be the name of this computer in between.
+    let .Some((_, path)) = cut(uri[7..uri.len].clone(), "/") else { return .None }
+    .Some(unescaped("/$path"))
+}

@@ -1,0 +1,199 @@
+/// What the readings need from Linux beyond plain files.
+namespace tlig
+
+pub shareable service Kernel {
+    /// Bytes sent and received by every TCP connection, by the number of its socket. The same
+    /// source as `ss` uses; it works without root. `false` if the kernel doesn't answer.
+    fn tcp_bytes(mut into: Vec<(u32, u64)>) -> bool
+
+    /// A handle that keeps meaning this process, even if its number is used again.
+    fn pin(pid: i32) -> i32 fails { std.os.Errno }
+    fn signal(pin: i32, signal: i32) fails { std.os.Errno }
+    fn unpin(pin: i32)
+
+    fn set_priority(pid: i32, nice: i32) fails { std.os.Errno }
+    /// Lets a thread run on these processors only.
+    fn set_affinity(tid: i32, cpus: Vec<u64>) fails { std.os.Errno }
+
+    /// Free and total bytes of the file system that holds `path`.
+    fn free_space(path: str) -> Option<(u64, u64)>
+
+    /// The graphics cards that NVIDIA's own library reports.
+    fn nvidia() -> Vec<Gpu>
+}
+
+shareable extern service Raw {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn setsockopt(fd: i32, level: i32, name: i32, value: [u64]) -> i32 = "setsockopt"
+    fn send(fd: i32, bytes: [u8], flags: i32) -> i64 = "send"
+    fn recv(fd: i32, mut bytes: [u8], flags: i32) -> i64 = "recv"
+    fn close(fd: i32) -> i32 = "close"
+    fn syscall(number: i64, a: i64, b: i64, c: i64, d: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn setpriority(which: i32, who: i32, nice: i32) -> i32 fails { std.os.Errno } = "setpriority"
+    fn sched_setaffinity(tid: i32, size: std.ffi.CSize, @ptr mask: [u64]) -> i32 fails { std.os.Errno } = "sched_setaffinity"
+    fn statvfs(@ptr path: [u8], @ptr mut into: [u64]) -> i32 = "statvfs"
+    fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, @ptr name: [u8]) -> u64 = "dlsym"
+}
+
+/// NVIDIA's management library is only there on computers that use its driver, so its functions
+/// are looked up while the program runs.
+shareable extern service Nvml {
+    @indirect fn start(f: u64) -> i32
+    @indirect fn count(f: u64, mut n: u32) -> i32
+    @indirect fn handle(f: u64, i: u32, mut card: u64) -> i32
+    @indirect fn name(f: u64, card: u64, @ptr mut into: [u8], len: u32) -> i32
+    @indirect fn number(f: u64, card: u64, mut n: u32) -> i32
+    @indirect fn chosen(f: u64, card: u64, which: u32, mut n: u32) -> i32
+    @indirect fn pair(f: u64, card: u64, @ptr mut into: [u32]) -> i32
+    @indirect fn memory(f: u64, card: u64, @ptr mut into: [u64]) -> i32
+}
+
+const PIDFD_SEND_SIGNAL: i64 = 424
+const PIDFD_OPEN: i64 = 434
+const CPU_WORDS: u64 = 16
+
+pub layer Kernel.Live: Kernel needs { Raw, Nvml } {
+    fn tcp_bytes(mut into: Vec<(u32, u64)>) -> bool {
+        // AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG
+        let fd = try { Raw.socket(16, 2 | 0x80000, 4)? } catch { std.os.Errno { .. } => return false }
+        defer { let _ = Raw.close(fd) }
+        // SOL_SOCKET, SO_RCVTIMEO: never wait longer than a second.
+        let _ = Raw.setsockopt(fd, 1, 20, [1, 0])
+        for family in [2u8, 10] {
+            let ask = tcp_request(family)
+            if Raw.send(fd, ask.view_of(), 0) < 0 { return false }
+            let buf = std.Vec.zeroed_u8(65536)
+            loop {
+                let n = Raw.recv(fd, mut buf, 0)
+                if n <= 0 { return false }
+                match tcp_answer(buf.view_range(0, n.to_u64()), mut into) {
+                    .More => continue
+                    .Done => break
+                    .Failed => return false
+                }
+            }
+        }
+        true
+    }
+
+    fn pin(pid: i32) -> i32 fails { std.os.Errno } { Raw.syscall(PIDFD_OPEN, pid.to_i64(), 0, 0, 0)?.to_i32() }
+    fn signal(pin: i32, signal: i32) fails { std.os.Errno } {
+        let _ = Raw.syscall(PIDFD_SEND_SIGNAL, pin.to_i64(), signal.to_i64(), 0, 0)?
+    }
+    fn unpin(pin: i32) { let _ = Raw.close(pin) }
+
+    fn set_priority(pid: i32, nice: i32) fails { std.os.Errno } { let _ = Raw.setpriority(0, pid, nice)? }
+
+    fn set_affinity(tid: i32, cpus: Vec<u64>) fails { std.os.Errno } {
+        let mask: Vec<u64> = std.Vec.filled(CPU_WORDS, 0)
+        for c in cpus { if c / 64 < CPU_WORDS { mask[c / 64] = mask[c / 64] | (1 << (c % 64)) } }
+        let _ = Raw.sched_setaffinity(tid, std.ffi.CSize.from_u64(CPU_WORDS * 8), mask.view_of())?
+    }
+
+    fn free_space(path: str) -> Option<(u64, u64)> {
+        // struct statvfs: block size, fragment size, blocks, free, free for users...
+        let s: Vec<u64> = std.Vec.filled(32, 0)
+        if Raw.statvfs("$path\0", mut s) != 0 { return .None }
+        .Some((s[4] * s[1], s[2] * s[1]))
+    }
+
+    fn nvidia() -> Vec<Gpu> {
+        let cards: Vec<Gpu> = []
+        // RTLD_LAZY. A library that is open already is not loaded again.
+        let library = Raw.dlopen("libnvidia-ml.so.1\0", 1)
+        if library == 0 { return cards }
+        let start = Raw.dlsym(library, "nvmlInit_v2\0")
+        let count = Raw.dlsym(library, "nvmlDeviceGetCount_v2\0")
+        let handle = Raw.dlsym(library, "nvmlDeviceGetHandleByIndex_v2\0")
+        if start == 0 || count == 0 || handle == 0 { return cards }
+        if Nvml.start(start) != 0 { return cards }
+        let n: u32 = 0
+        if Nvml.count(count, mut n) != 0 { return cards }
+        let name = Raw.dlsym(library, "nvmlDeviceGetName\0")
+        let busy = Raw.dlsym(library, "nvmlDeviceGetUtilizationRates\0")
+        let memory = Raw.dlsym(library, "nvmlDeviceGetMemoryInfo\0")
+        let clock = Raw.dlsym(library, "nvmlDeviceGetClockInfo\0")
+        let power = Raw.dlsym(library, "nvmlDeviceGetPowerUsage\0")
+        let heat = Raw.dlsym(library, "nvmlDeviceGetTemperature\0")
+        for i in 0..n.to_u64() {
+            let card: u64 = 0
+            if Nvml.handle(handle, i.to_u32(), mut card) != 0 { continue }
+            let g = Gpu { name: "NVIDIA GPU", driver: "nvidia" }
+            let text = std.Vec.zeroed_u8(96)
+            if name != 0 && Nvml.name(name, card, mut text, 96) == 0 {
+                let len = text.find_index { b => b == 0 } ?? 96
+                g.name = std.text.from_utf8_lossy(text.view_range(0, len))
+            }
+            let load: Vec<u32> = [0, 0]
+            if busy != 0 && Nvml.pair(busy, card, mut load) == 0 { g.busy = .Ok(load[0].to_f32()) }
+            // Total, free and used bytes.
+            let mem: Vec<u64> = [0, 0, 0]
+            if memory != 0 && Nvml.memory(memory, card, mut mem) == 0 {
+                g.vram_total = .Some(mem[0])
+                g.vram_used = .Some(mem[2])
+            }
+            let v: u32 = 0
+            if clock != 0 && Nvml.chosen(clock, card, 0, mut v) == 0 { g.mhz = .Some(v.to_f32()) }
+            if clock != 0 && Nvml.chosen(clock, card, 2, mut v) == 0 { g.mem_mhz = .Some(v.to_f32()) }
+            if heat != 0 && Nvml.chosen(heat, card, 0, mut v) == 0 { g.temp = .Some(v.to_f32()) }
+            if power != 0 && Nvml.number(power, card, mut v) == 0 { g.watts = .Some(v.to_f32() / 1000.0) }
+            cards.push(g)
+        }
+        cards
+    }
+}
+
+/// `SOCK_DIAG_BY_FAMILY` for TCP: a `nlmsghdr` of 16 bytes and an `inet_diag_req_v2` of 56.
+fn tcp_request(family: u8) -> Vec<u8> {
+    let b = std.Vec.zeroed_u8(72)
+    b.put_u32_le(0, 72)
+    b.put_u16_le(4, 20)
+    // NLM_F_REQUEST | NLM_F_DUMP
+    b.put_u16_le(6, 0x301)
+    b.put_u32_le(8, 1)
+    b[16] = family
+    b[17] = 6
+    // Ask for `tcp_info`.
+    b[18] = 1 << 1
+    // Every state except LISTEN (10) and TIME_WAIT (6), which carry no traffic.
+    b.put_u32_le(20, 0xfff - (1 << 10) - (1 << 6))
+    b
+}
+
+pub enum Answer { More, Done, Failed }
+
+fn word(b: [u8], at: u64, size: u64) -> Option<u64> {
+    if at + size > b.len { return .None }
+    let v: u64 = 0
+    for i in 0..size { v = v | (b[at + i].to_u64() << (8 * i)) }
+    .Some(v)
+}
+
+/// Reads one part of the kernel's answer.
+pub fn tcp_answer(b: [u8], mut into: Vec<(u32, u64)>) -> Answer {
+    let at: u64 = 0
+    while at + 16 <= b.len {
+        let len = word(b, at, 4) ?? 0
+        if len < 16 || at + len > b.len { return .Failed }
+        let kind = word(b, at + 4, 2) ?? 0
+        if kind == 3 { return .Done }
+        if kind == 2 { return .Failed }
+        // An `inet_diag_msg` is 72 bytes with the socket's number last, then come attributes.
+        let msg = b[at + 16..at + len]
+        if word(msg, 68, 4) is .Some(inode) {
+            let a: u64 = 72
+            while a + 4 <= msg.len {
+                let size = word(msg, a, 2) ?? 0
+                if size < 4 || a + size > msg.len { break }
+                // Inside `tcp_info`, bytes acknowledged and received are at 120 and 128.
+                if (word(msg, a + 2, 2) ?? 0) == 2 && size >= 4 + 136 {
+                    into.push((inode.to_u32(), (word(msg, a + 124, 8) ?? 0) + (word(msg, a + 132, 8) ?? 0)))
+                }
+                a += (size + 3) / 4 * 4
+            }
+        }
+        at += (len + 3) / 4 * 4
+    }
+    .More
+}

@@ -1,0 +1,30 @@
+namespace tlig
+
+test "every tint is readable" {
+    for (tint, _name) in TINTS {
+        for strong in [false, true] {
+            let p = make_palette(Settings { tint, high_contrast: strong }, .None)
+            let inks: [(str, ui.Color, f32); 7] = [("text", p.text, 7.0), ("dim", p.dim, 4.5), ("cpu", p.cpu, 3.0), ("kernel", p.kernel, 3.0), ("mem", p.mem, 3.0), ("power", p.power, 3.0), ("accent", p.accent, 3.0)]
+            for (_what, ink, least) in inks {
+                for behind in [p.bg, p.panel, p.card] {
+                    assert contrast(ink, behind) >= least
+                }
+            }
+        }
+    }
+}
+
+test "omarchy colors" {
+    let .Some(p) = omarchy_palette("mode = \"dark\"\naccent = \"#faa968\"\nbackground = \"#05182e\"\nforeground = \"#f6dcac\"\nred = \"#06192f\"\n") else { assert false; return }
+    assert p.dark
+    assert p.accent == rgb(0xfaa968)
+    // A theme color that can't be read is replaced.
+    assert p.bad == dark_palette().bad
+    assert omarchy_palette("") is .None
+}
+
+test "saturation keeps hue and brightness" {
+    let gray = make_palette(Settings { tint: .Dark, saturation: 0 }, .None)
+    assert gray.cpu.r == gray.cpu.g && gray.cpu.g == gray.cpu.b
+    assert hsv(0.0, 1.0, 1.0) == rgb(0xff0000)
+}

@@ -1,0 +1,317 @@
+/// The main window: the menu at the side, the page, the bar below, and what lies over them.
+namespace tlig
+
+const STATUS_H: f32 = 40.0
+const WIDE_NAV: f32 = 208.0
+const SLIM_NAV: f32 = 54.0
+
+/// The room a page has.
+@derive(Copy)
+pub struct Room { w: f32, h: f32 }
+
+pub fn draw(a: State, mut v: ui.View<Msg>) {
+    let p = a.palette
+    let size = v.vp()
+    if a.saver is .Some(s) {
+        saver_page(mut v, a, s)
+        v.on_click(.Saver(false))
+        v.key(.Escape, ui.Mods {}, .Saver(false))
+        v.key(.F { n: 12 }, ui.Mods {}, .Saver(false))
+        return
+    }
+    let slim = size.w < 900.0
+    let nav_w = if !a.settings.sidebar { 0.0 } else if slim { SLIM_NAV } else { WIDE_NAV }
+    let back = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    v.stack("window", ui.Box { w: px(size.w), h: px(size.h), style: back }) { mut v =>
+        v.col("all", ui.Box { w: px(size.w), h: px(size.h) }) { mut v =>
+            v.row("upper", ui.Box { h: px(size.h - STATUS_H) }) { mut v =>
+                if nav_w > 0.0 { nav(mut v, a, nav_w, size.h - STATUS_H, slim) }
+                v.col("page", ui.Box { w: px(size.w - nav_w), h: px(size.h - STATUS_H), gap: 11.0, pad: ui.Insets.xy(18.0, 12.0) }) { mut v =>
+                    let room = Room { w: size.w - nav_w - 36.0, h: size.h - STATUS_H - 24.0 - 45.0 }
+                    header(mut v, a)
+                    v.col(a.page.name(), ui.Box { w: px(room.w), h: px(room.h), gap: 6.0 }) { mut v => page(mut v, a, room) }
+                }
+            }
+            status(mut v, a, size.w)
+        }
+        overlays(mut v, a, size)
+    }
+    keys(mut v, a)
+}
+
+fn keys(mut v: ui.View<Msg>, a: State) {
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.F { n: 12 }, ui.Mods {}, .Saver(true))
+    v.key(.Char { ch: 'r' }, ctrl, .ToggleRecording)
+    v.key(.Char { ch: 98 }, ctrl, .Settings(Settings { sidebar: !a.settings.sidebar, ..a.settings.clone() }))
+    v.key(.Char { ch: 44 }, ctrl, .Open(.Settings))
+    v.key(.Char { ch: 113 }, ctrl, .Quit)
+    for i in 0u64..9 { v.key(.Char { ch: 49 + i.to_u32() }, ctrl, .Open(PAGES[i].0)) }
+    v.key(.Space, ui.Mods {}, .TogglePause)
+}
+
+fn header(mut v: ui.View<Msg>, a: State) {
+    let p = a.palette
+    v.row("header", ui.Box { h: px(34.0), gap: 8.0, align: .Center }) { mut v =>
+        press(mut v, a, "menu", Btn { icon: I_SIDEBAR_SIMPLE, tip: "Show or hide the menu (Ctrl+B)", bare: true, size: 18.0 }, .Settings(Settings { sidebar: !a.settings.sidebar, ..a.settings.clone() }))
+        title(mut v, a, "title", a.t(a.page.name()), 26.0)
+        v.describe_heading()
+        if a.replay is .Some(r) {
+            badge(mut v, "state", "${a.t("Replay")}: ${r.name}", p.warn)
+        } else if a.paused is .Some(_) { badge(mut v, "state", a.t("Paused"), p.warn) }
+        v.space()
+        if a.page is .Performance | .Recorder | .Power {
+            words(mut v, "history", a.t("History"), 13.5, p.dim)
+            let spans: [(u32, str); 5] = [(60, "1 min"), (120, "2 min"), (300, "5 min"), (900, "15 min"), (3600, "1 hour")]
+            let now = "${a.settings.history_s} s"
+            let items: Vec<MenuItem> = []
+            for (s, n) in spans {
+                if s == a.settings.history_s { now = n.clone() }
+                items.push(option_of(n, s == a.settings.history_s, .Settings(Settings { history_s: s, ..a.settings.clone() })))
+            }
+            combo(mut v, a, "History", 100.0, now, items)
+        }
+    }
+}
+
+fn nav(mut v: ui.View<Msg>, a: State, w: f32, h: f32, slim: bool) {
+    let p = a.palette
+    let back = v.style(ui.Style { bg: .Some(p.panel) })
+    let inner = w - 20.0
+    v.col("nav", ui.Box { w: px(w), h: px(h), pad: ui.Insets.xy(10.0, 12.0), style: back }) { mut v =>
+        draw_box(mut v, w - 1.0, 0.0, 1.0, h, p.line, 0.0)
+        if !slim {
+            logo(mut v, a, inner)
+            gap(mut v, "under-logo", 18.0)
+        }
+        v.scroll("pages", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..PAGES.len {
+                let (page, name, sign) = PAGES[i].clone()
+                if i == TOOLS || page is .Settings {
+                    v.stack_at("line", i, ui.Box { w: px(inner), h: px(13.0) }) { mut v => draw_box(mut v, 0.0, 6.0, inner, 1.0, p.line, 0.0) }
+                }
+                let on = a.page == page
+                let style = v.style(ui.Style {
+                    radius: 6.0
+                    bg: .Some(if on { mix(p.panel, p.accent, 0.24) } else { ui.Color.clear() })
+                    hover_bg: .Some(if on { mix(p.panel, p.accent, 0.3) } else { mix(p.panel, p.text, 0.07) })
+                    border_w: 2.0
+                    border: .Some(ui.Color.clear())
+                    pressed_border: .Some(p.accent)
+                })
+                let shown = a.t(name)
+                v.stack(name, ui.Box { w: px(inner), h: px(32.0), style }) { mut v =>
+                    if on { draw_box(mut v, 0.0, 7.0, 3.0, 18.0, p.accent, 2.0) }
+                    draw_text(mut v, sign, ui.Rect { x: if slim { 8.0 } else { 14.0 }, y: 0.0, w: 24.0, h: 32.0 }, 18.0, if on { p.accent } else { p.dim }, SYMBOLS, .Left)
+                    if !slim { draw_text(mut v, shown, ui.Rect { x: 42.0, y: 0.0, w: inner - 44.0, h: 32.0 }, 15.0, if on { p.text } else { mix(p.dim, p.text, 0.45) }, BODY, .Left) }
+                }
+                v.on_click(.Open(page))
+                if on { v.describe(ui.SELECTED, "") }
+                v.describe_label(shown)
+                if slim { tip(mut v, a, shown) }
+            }
+        }
+    }
+}
+
+/// Our mark: a rising row of meter segments with the processor's level lit.
+fn logo(mut v: ui.View<Msg>, a: State, w: f32) {
+    let p = a.palette
+    v.stack("logo", ui.Box { w: px(w), h: px(44.0) }) { mut v =>
+        for i in 0u64..5 {
+            let h = 10.0 + i.to_f32() * 6.0
+            let lit = i == 0 || (a.latest.cpu.usage ?? 0.0) / 100.0 * 5.0 > i.to_f32()
+            draw_box(mut v, 6.0 + i.to_f32() * 7.0, 40.0 - h, 5.0, h, mix(p.panel, p.accent, if lit { 1.0 } else { 0.35 }), 1.0)
+        }
+        draw_text(mut v, "TLIG", ui.Rect { x: 50.0, y: 1.0, w: w - 50.0, h: 28.0 }, 23.0, p.text, HEADING, .Left)
+        draw_text(mut v, "BENCHMARK", ui.Rect { x: 51.0, y: 26.0, w: w - 51.0, h: 16.0 }, 11.5, p.accent, HEADING, .Left)
+    }
+    v.describe_label("TLIG Benchmark")
+}
+
+fn status(mut v: ui.View<Msg>, a: State, w: f32) {
+    let p = a.palette
+    let s = a.latest
+    let back = v.style(ui.Style { bg: .Some(p.panel) })
+    v.row("status", ui.Box { w: px(w), h: px(STATUS_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: back }) { mut v =>
+        draw_box(mut v, 0.0, 0.0, w, 1.0, p.line, 0.0)
+        if s.generation == 0 { badge(mut v, "state", "Starting…", p.dim) } else {
+            if a.replay is .Some(_) { badge(mut v, "state", a.t("Replay"), p.warn) } else if a.paused is .Some(_) { badge(mut v, "state", a.t("Paused"), p.warn) } else { badge(mut v, "state", a.t("Live"), p.good) }
+            if w > 620.0 { words(mut v, "processes", "${s.cpu.processes} ${a.t("processes")}", 13.5, p.dim) }
+            if w > 760.0 { words(mut v, "uptime", "${a.t("Up time")} ${uptime_text(s.cpu.uptime)}", 13.5, p.dim) }
+        }
+        if a.working > 0 { spinner(mut v, a, "working") }
+        v.space()
+        let tints: Vec<MenuItem> = []
+        for (t, name) in TINTS { tints.push(option_of(a.t(name), a.settings.tint == t, .Settings(Settings { tint: t, ..a.settings.clone() }))) }
+        menu_button(mut v, a, "Colors", I_PALETTE, "", Menu { x: 0.0, y: 0.0, w: 230.0, items: tints, saturation: true })
+        icon_button(mut v, a, I_PICTURE_IN_PICTURE, "Open the popout", .Popout)
+        let live = a.replay is .None && a.paused is .None
+        if !live { button(mut v, a, "Back to live", .BackToLive) }
+        let on = a.recording is .Some(_)
+        press(mut v, a, "record", Btn { icon: if on { I_STOP } else { I_RECORD }, ink: .Some(p.bad), tip: if on { "Stop recording (Ctrl+R)" } else { "Record (Ctrl+R)" } }, .ToggleRecording)
+        press(mut v, a, "freeze", Btn { icon: if a.playing() { I_PAUSE } else { I_PLAY }, tip: "Freeze or continue (Space)" }, .TogglePause)
+        let time = if a.replay is .Some(r) { r.at } else if a.recording is .Some(r) { r.0 } else { 0.0 }
+        num(mut v, "time", timecode(time), 14.0, if on { p.bad } else if a.replay is .Some(_) { p.warn } else { p.dim })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Over the page
+// ---------------------------------------------------------------------------
+
+/// A box somewhere over everything else.
+fn floating(mut v: ui.View<Msg>, key: str, x: f32, y: f32, blocks: bool, body: (mut ui.View<Msg>) -> ()) {
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: std.f32.max(x, 0.0), top: std.f32.max(y, 0.0), right: 0.0, bottom: 0.0 } })
+    // Only the box itself takes clicks, not the room to its left and above it.
+    let held = v.style(ui.Style { overlay: true, blocks_input: blocks })
+    v.stack(key, ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+        v.stack("hold", ui.Box { w: .Hug, h: .Hug, style: held }) { mut v => body(mut v) }
+    }
+}
+
+/// Covers the window, so a click beside a menu or question doesn't reach what is below. Keys that
+/// belong to the window are off meanwhile, so Escape is bound here.
+fn cover(mut v: ui.View<Msg>, key: str, size: ui.Size, dark: f32, msg: Msg) {
+    let style = v.style(ui.Style { overlay: true, bg: .Some(rgb(0).with_alpha(dark)) })
+    v.stack(key, ui.Box { w: px(size.w), h: px(size.h), style }) { mut v =>
+        v.key(.Escape, ui.Mods {}, msg.clone())
+        v.spacer("fill", .Fill, .Fill)
+    }
+    v.on_click(msg.clone())
+    v.on_right_click(msg.clone())
+}
+
+fn overlays(mut v: ui.View<Msg>, a: State, size: ui.Size) {
+    let p = a.palette
+    if a.question is .Some(q) {
+        cover(mut v, "question-cover", size, 0.45, .No)
+        floating(mut v, "question", (size.w - 446.0) / 2.0, size.h * 0.32, true) { mut v =>
+            card(mut v, a, "box", 446.0) { mut v =>
+                title(mut v, a, "title", q.title, 20.0)
+                v.describe_heading()
+                wrapped(mut v, "body", q.body, 14.5, p.text)
+                gap(mut v, "gap", 4.0)
+                v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                    button(mut v, a, "Cancel", .No)
+                    press(mut v, a, "yes", Btn { label: a.t(q.button), ink: .Some(p.bg), fill: .Some(p.bad) }, .Yes)
+                }
+            }
+        }
+    }
+    if a.processors is .Some(x) { processors(mut v, a, x, size) }
+    if !a.toasts.is_empty() {
+        let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: std.f32.max(size.w - 382.0, 0.0), top: 0.0, right: 16.0, bottom: 52.0 } })
+        v.col("toasts", ui.Box { w: px(size.w), h: px(size.h), justify: .End, gap: 6.0, style: place }) { mut v =>
+            for x in a.toasts { toast(mut v, a, x) }
+        }
+    }
+    if a.menu is .Some(m) {
+        cover(mut v, "menu-cover", size, 0.0, .CloseMenu)
+        menu_box(mut v, a, m, size)
+    }
+    if a.tip is .Some(x) {
+        if a.menu is .None && a.question is .None && a.now - std.num.min(x.since, a.now) >= 350000000 {
+            let w = 0.0f32
+            let lines: Vec<str> = []
+            for l in x.text.lines() {
+                w = std.f32.max(w, v.measure_text(l, font(13.0, BODY)))
+                lines.push(l.clone())
+            }
+            let (bw, bh) = (std.f32.min(w + 18.0, 520.0), lines.len().to_f32() * 18.0 + 10.0)
+            let y = if x.y + 22.0 + bh > size.h { x.y - bh - 10.0 } else { x.y + 22.0 }
+            floating(mut v, "tip", std.f32.min(x.x + 8.0, size.w - bw - 6.0), y, false) { mut v =>
+                v.stack("box", ui.Box { w: px(bw), h: px(bh) }) { mut v =>
+                    draw_frame(mut v, 0.0, 0.0, bw, bh, p.card, 6.0, 1.0, p.line)
+                    for i in 0..lines.len() { draw_text(mut v, lines[i], ui.Rect { x: 9.0, y: 5.0 + i.to_f32() * 18.0, w: bw - 14.0, h: 18.0 }, 13.0, p.text, BODY, .Left) }
+                }
+            }
+        }
+    }
+}
+
+fn toast(mut v: ui.View<Msg>, a: State, x: Toast) {
+    let p = a.palette
+    let c = if x.bad { p.bad } else { p.good }
+    let style = card_style(mut v, mix(p.card, c, 0.12), c)
+    v.row("toast-${x.number}", ui.Box { w: px(366.0), gap: 8.0, pad: ui.Insets.all(13.0), style }) { mut v =>
+        icon(mut v, "icon", if x.bad { I_WARNING } else { I_CHECK_CIRCLE }, 18.0, c)
+        v.col("text", ui.Box { w: px(278.0) }) { mut v => wrapped(mut v, "text", x.text, 14.5, p.text) }
+        v.describe_live_polite()
+        press(mut v, a, "close", Btn { icon: I_X, tip: "Close", bare: true, size: 13.0 }, .Dismiss(x.number))
+    }
+}
+
+fn menu_box(mut v: ui.View<Msg>, a: State, m: Menu, size: ui.Size) {
+    let p = a.over ?? a.palette
+    let w = std.f32.max(m.w, 120.0)
+    let marks = m.items.any({ i => i.mark is .Radio(_) | .Check(_) })
+    for i in m.items { w = std.f32.max(w, v.measure_text(i.label, font(14.5, BODY)) + (if marks { 50.0 } else { 28.0 })) }
+    w = std.f32.min(w, 560.0)
+    let h = 10.0f32
+    for i in m.items { h += if i.mark is .Line { 9.0 } else { 27.0 } }
+    if m.saturation { h += 64.0 }
+    let shown = std.f32.min(h, size.h - 16.0)
+    let x = std.f32.max(std.f32.min(m.x, size.w - w - 8.0), 8.0)
+    let y = std.f32.max(std.f32.min(m.y, size.h - shown - 8.0), 8.0)
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.line), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35 })
+    floating(mut v, "menu", x, y, true) { mut v =>
+        v.col("box", ui.Box { w: px(w), h: px(shown), pad: ui.Insets.all(5.0), style }) { mut v =>
+            v.scroll("items", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..m.items.len() {
+                    let x = m.items[i].clone()
+                    let iw = w - 10.0
+                    if x.mark is .Line {
+                        v.stack_ix(i, ui.Box { w: px(iw), h: px(9.0) }) { mut v => draw_box(mut v, 0.0, 4.0, iw, 1.0, p.line, 0.0) }
+                        continue
+                    }
+                    let quiet = x.mark is .Title
+                    let row = v.style(if quiet { ui.Style {} } else { ui.Style { radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(mix(p.card, p.accent, 0.3)), border_w: 1.5, border: .Some(ui.Color.clear()), pressed_border: .Some(p.accent) } })
+                    v.stack_ix(i, ui.Box { w: px(iw), h: px(27.0), style: row }) { mut v =>
+                        let sign = match x.mark { .Radio(true) => I_RADIO_BUTTON, .Radio(false) => I_CIRCLE, .Check(true) => I_CHECK_SQUARE, .Check(false) => I_SQUARE, _ => "" }
+                        let on = x.mark is .Radio(true) | .Check(true)
+                        if !sign.is_empty() { draw_text(mut v, sign, ui.Rect { x: 6.0, y: 0.0, w: 20.0, h: 27.0 }, 16.0, if on { p.accent } else { p.dim }, SYMBOLS, .Left) }
+                        let from = if marks && !quiet { 30.0f32 } else { 9.0 }
+                        draw_text(mut v, x.label, ui.Rect { x: from, y: 0.0, w: iw - from - 4.0, h: 27.0 }, if quiet { 12.5 } else { 14.5 }, if quiet { p.dim } else { p.text }, BODY, .Left)
+                    }
+                    if !quiet {
+                        v.on_click(.Chosen(i))
+                        v.describe_label(x.label)
+                    }
+                }
+                if m.saturation {
+                    v.col("saturation", ui.Box { gap: 2.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                        words(mut v, "name", a.t("Saturation"), 14.0, p.text)
+                        slider(mut v, a, "Saturation", a.settings.saturation)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which processors a process may use.
+fn processors(mut v: ui.View<Msg>, a: State, x: Processors, size: ui.Size) {
+    cover(mut v, "processors-cover", size, 0.45, .No)
+    let n = a.latest.cpu.cores.len()
+    floating(mut v, "processors", (size.w - 446.0) / 2.0, std.f32.max(size.h * 0.2, 10.0), true) { mut v =>
+        card(mut v, a, "box", 446.0) { mut v =>
+            title(mut v, a, "title", "Processors ${x.name} may use", 19.0)
+            let rows = (n + 5) / 6
+            v.scroll("all", ui.Box { h: px(std.f32.min(rows.to_f32() * 30.0, size.h * 0.45)), gap: 2.0 }) { mut v =>
+                for r in 0..rows {
+                    v.row_ix(r, ui.Box {}) { mut v =>
+                        for c in r * 6..std.num.min(r * 6 + 6, n) {
+                            v.row_ix(c, ui.Box { w: px(68.0) }) { mut v => check(mut v, a, "cpu", "$c", x.set.contains(c), true, .Processor(c)) }
+                        }
+                    }
+                }
+            }
+            beside(mut v, "buttons") { mut v =>
+                button(mut v, a, "All", .AllProcessors)
+                button(mut v, a, "Cancel", .SetProcessors(false))
+                button_if(mut v, a, "Apply", !x.set.is_empty(), .SetProcessors(true))
+            }
+        }
+    }
+}

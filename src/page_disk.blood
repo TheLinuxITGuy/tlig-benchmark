@@ -1,0 +1,196 @@
+/// The Disk space page.
+namespace tlig
+
+fn disk_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let view = a.view("disk", "Folders")
+    let busy = a.scanning is .Some(_)
+    let folder = a.folder.clone()
+    let h = r.h
+    let narrow = r.w < 860.0
+    beside_or_below(mut v, "top", narrow, { mut v =>
+        typing(mut v, a, "folder", "Folder", a.folder, 300.0, { move s => .Folder(move s) })
+        icon_button(mut v, a, I_FOLDER_OPEN, "Choose a folder", .Start(.Pick { purpose: .ScanFolder }))
+        if busy { button(mut v, a, "Cancel", .StopScan) } else {
+            button(mut v, a, "Scan", .Scan(folder.clone()))
+            button(mut v, a, "Whole computer", .Scan("/"))
+        }
+    }, { mut v =>
+        if !narrow { gap(mut v, "gap", 4.0) }
+        views(mut v, a, "disk", ["Folders", "Largest files", "Past scans"], view)
+    })
+    h -= LINE_H * (if narrow { 2.0 } else { 1.0 })
+    if !busy { v.key(.Enter, ui.Mods {}, .Scan(folder.clone())) }
+    if a.space is .Some((free, all)) {
+        let used = (all - std.num.min(free, all)).to_f32() / std.num.max(all, 1).to_f32() * 100.0
+        beside(mut v, "used") { mut v =>
+            meter(mut v, a, "Disk used", .Some(used), pct_text(used), p.disk, 300.0, 12.0, true)
+            words(mut v, "free", "${bytes_text(free)} free of ${bytes_text(all)}", 13.5, p.dim)
+        }
+        h -= 25.0
+    }
+    if !a.scan_error.is_empty() { notice(mut v, a, "error", p.bad, a.scan_error); h -= 48.0 }
+    if a.scanning is .Some(s) {
+        card(mut v, a, "scanning", r.w) { mut v =>
+            v.row("numbers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                spinner(mut v, a, "spinner")
+                num(mut v, "count", "${thousands(s.files)} files, ${bytes_text(s.bytes)}", 14.0, p.text)
+            }
+            one_line(mut v, "at", s.current, r.w - 26.0, 13.0, p.dim, BODY)
+        }
+        h -= 78.0
+    }
+    if view == "Past scans" { past_list(mut v, a, r.w); return }
+    let .Some(s) = a.scan else {
+        if !busy { words(mut v, "none", "Scan a folder to see what takes up space. Nothing is changed or deleted.", 14.0, p.dim) }
+        return
+    }
+    if view == "Largest files" { largest(mut v, a, s, r.w, h) } else { folders(mut v, a, s, r.w, h) }
+}
+
+fn past_list(mut v: ui.View<Msg>, a: State, w: f32) {
+    let p = a.palette
+    if a.past.is_empty() { words(mut v, "none", "Finished scans are listed here, so you can see what grew.", 14.0, p.dim); return }
+    scrolling(mut v, "past", 6.0) { mut v =>
+        for i in 0..a.past.len() {
+            let x = a.past[i]
+            card(mut v, a, "past-$i", w) { mut v =>
+                beside(mut v, "row") { mut v =>
+                    title(mut v, a, "root", x.root, 16.0)
+                    num(mut v, "size", bytes_text(x.size), 14.0, p.disk)
+                    // Compare with the scan before it of the same folder.
+                    for j in i + 1..a.past.len() {
+                        let o = a.past[j]
+                        if o.root != x.root { continue }
+                        let more = x.size >= o.size
+                        let change = if more { x.size - o.size } else { o.size - x.size }
+                        words(mut v, "change", "${if more { "+" } else { "−" }}${bytes_text(change)}", 14.0, if more && change > 0 { p.warn } else { p.good })
+                        let (name, most) = ("", 0u64)
+                        for n in x.top { for q in o.top { if q.a == n.a && n.b > q.b && n.b - q.b > most { name = n.a.clone(); most = n.b - q.b } } }
+                        if most > 1048576 { words(mut v, "grew", "Most growth: $name (+${bytes_text(most)})", 13.5, p.dim) }
+                        break
+                    }
+                    v.space()
+                    words(mut v, "when", "${datetime(x.when, a.zone)}   ${thousands(x.files)} files", 13.5, p.dim)
+                    icon_button(mut v, a, I_TRASH, "Remove from this list", .ForgetScan(i))
+                }
+            }
+        }
+    }
+}
+
+fn largest(mut v: ui.View<Msg>, a: State, s: Scan, w: f32, h: f32) {
+    let ids: Vec<str> = []
+    for f in s.largest { ids.push(f.path.clone()) }
+    let top = if s.largest.is_empty() { 1.0f32 } else { s.largest[0].size.to_f32() }
+    let l = a.list("files")
+    table(mut v, a, "files", w, h, [Col { id: "File", width: 620.0 }, Col { id: "Size", width: 130.0, right: true }], ("Size", false), ids, ids.find_index({ x => x == l.chosen }), true) { i, c =>
+        if c == "File" { .Text(s.largest[i].path.clone()) } else { .Bar(bytes_text(s.largest[i].size), s.largest[i].size.to_f32() / top, a.palette.disk) }
+    }
+}
+
+fn file_menu(a: State, path: str) -> Vec<MenuItem> { [item(a.t("Open file location"), .Reveal(path.clone())), item(a.t("Copy path"), .Copy(path.clone()))] }
+
+/// One folder or file in the map.
+struct MapTile { name: str, size: u64, files: u64, dir: bool, c: ui.Color, at: Area }
+
+fn folders(mut v: ui.View<Msg>, a: State, s: Scan, w: f32, h: f32) {
+    let p = a.palette
+    beside(mut v, "path") { mut v =>
+        press(mut v, a, "root", Btn { label: s.root.clone(), bare: true }, .Enter([]))
+        for i in 0..a.inside.len() {
+            words(mut v, "sep-$i", "›", 14.0, p.dim)
+            press(mut v, a, "part-$i", Btn { label: a.inside[i].clone(), bare: true }, .Enter(a.inside[0..i + 1].to_vec()))
+        }
+        let denied = if s.denied > 0 { "   ${thousands(s.denied)} folders couldn't be read" } else { "" }
+        words(mut v, "count", "${thousands(s.tree.files)} files in ${fixed(s.seconds, 1)} s$denied", 13.0, p.dim)
+    }
+    let .Some(node) = s.tree.find(a.inside) else { return }
+    let kids = node.children.filter { c => c.size > 0 }
+    let tall = h - 34.0
+    let list_w = std.f32.clamp(w * 0.34, 240.0, 380.0)
+    let map_w = w - list_w - 12.0
+    let hues = [p.disk, p.gpu, p.mem, p.temp, p.cpu, p.power, p.net, p.kernel]
+    let sizes: Vec<u64> = []
+    for c in kids { sizes.push(c.size) }
+    let areas = treemap(sizes, Area { x: 0.0, y: 0.0, w: map_w, h: tall })
+    let tiles: Vec<MapTile> = []
+    for i in 0..kids.len() {
+        let c = kids[i]
+        tiles.push(MapTile { name: c.name.clone(), size: c.size, files: c.files, dir: c.dir, c: if c.dir { hues[i % 8] } else { p.dim }, at: Area { x: areas[i].x + 1.0, y: areas[i].y + 1.0, w: areas[i].w - 2.0, h: areas[i].h - 2.0 } })
+    }
+    let over = pointed(a, "map")
+    v.row("map-and-list", ui.Box { h: px(tall), gap: 12.0 }) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true })
+        v.stack("map", ui.Box { w: px(map_w), h: px(tall), style: clip }) { mut v =>
+            for i in 0..tiles.len() { draw_tile(mut v, a, tiles[i], kids[i], over == .Some(i)) }
+        }
+        let boxes = tiles.clone()
+        let path = a.inside.clone()
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+            let hit = boxes.find_index({ t => e.x >= t.at.x && e.x < t.at.x + t.at.w && e.y >= t.at.y && e.y < t.at.y + t.at.h })
+            match e.kind {
+                .Leave => .Send(.Both([.Point(.None), .Tip(.None)]))
+                .Move => {
+                    if hit == over { return .Pass }
+                    let .Some(i) = hit else { return .Send(.Both([.Point(.None), .Tip(.None)])) }
+                    let t = boxes[i]
+                    .Send(.Both([.Point(.Some(("map", i.to_f32()))), .Tip(.Some(Tip { text: "${t.name}\n${bytes_text(t.size)}\n${thousands(t.files)} files", x: e.rect.x + e.x, y: e.rect.y + e.y }))]))
+                }
+                .Down { .. } => {
+                    let .Some(i) = hit else { return .Pass }
+                    if !boxes[i].dir { return .Pass }
+                    let to = path.clone()
+                    to.push(boxes[i].name.clone())
+                    .Send(.Enter(to))
+                }
+                _ => .Pass
+            }
+        }
+        v.scroll("list", ui.Box { w: px(list_w), h: px(tall), gap: 2.0 }) { mut v =>
+            let here = if a.inside.is_empty() { "" } else { a.inside[a.inside.len() - 1].clone() }
+            strong(mut v, "size", "${bytes_text(node.size)}   $here", 15.0, p.text)
+            for i in 0..tiles.len() {
+                let t = tiles[i]
+                let lw = list_w - 12.0
+                let style = v.style(ui.Style { radius: 3.0, border_w: 1.0, bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), hover_border: .Some(t.c), pressed_border: .Some(t.c) })
+                v.stack_at("kid", i, ui.Box { w: px(lw), h: px(24.0), style }) { mut v =>
+                    draw_box(mut v, 0.0, 0.0, lw * t.size.to_f32() / std.num.max(node.size, 1).to_f32(), 24.0, mix(p.bg, t.c, 0.25), 3.0)
+                    draw_text(mut v, if t.dir { I_FOLDER } else { I_FILE }, ui.Rect { x: 6.0, y: 0.0, w: 18.0, h: 24.0 }, 14.0, t.c, SYMBOLS, .Left)
+                    draw_text(mut v, t.name, ui.Rect { x: 26.0, y: 0.0, w: lw - 112.0, h: 24.0 }, 14.0, p.text, BODY, .Left)
+                    draw_text(mut v, bytes_text(t.size), ui.Rect { x: lw - 85.0, y: 0.0, w: 80.0, h: 24.0 }, 12.5, p.text, MONO, .Right)
+                }
+                if t.dir {
+                    let to = a.inside.clone()
+                    to.push(t.name.clone())
+                    v.on_click(.Enter(to))
+                }
+                v.describe_label("${t.name} ${bytes_text(t.size)}")
+            }
+        }
+    }
+    if !a.inside.is_empty() { v.key(.Backspace, ui.Mods {}, .Enter(a.inside[0..a.inside.len() - 1].to_vec())) }
+}
+
+fn draw_tile(mut v: ui.View<Msg>, a: State, t: MapTile, node: Node, over: bool) {
+    let p = a.palette
+    let r = t.at
+    if r.w < 1.0 || r.h < 1.0 { return }
+    draw_frame(mut v, r.x, r.y, r.w, r.h, mix(p.bg, t.c, if over { 0.42 } else { 0.28 }), 3.0, 1.0, mix(p.bg, t.c, 0.7))
+    // One level deeper, so you can see what is inside before opening it.
+    if t.dir && r.w > 70.0 && r.h > 60.0 {
+        let sizes: Vec<u64> = []
+        for c in node.children { if c.size > 0 { sizes.push(c.size) } }
+        for q in treemap(sizes, Area { x: r.x + 3.0, y: r.y + 38.0, w: r.w - 6.0, h: r.h - 41.0 }) { draw_box(mut v, q.x + 0.75, q.y + 0.75, q.w - 1.5, q.h - 1.5, mix(p.bg, t.c, 0.4), 1.0) }
+    }
+    if r.w > 46.0 && r.h > 18.0 {
+        draw_text(mut v, t.name, ui.Rect { x: r.x + 6.0, y: r.y + 2.0, w: r.w - 9.0, h: 18.0 }, 13.5, p.text, BODY, .Left)
+        if r.h > 36.0 { draw_text(mut v, bytes_text(t.size), ui.Rect { x: r.x + 6.0, y: r.y + 20.0, w: r.w - 9.0, h: 16.0 }, 11.5, mix(p.dim, p.text, 0.5), MONO, .Left) }
+    }
+}
+
+/// Which part of something drawn in one piece the pointer is over.
+pub fn pointed(a: State, what: str) -> Option<u64> {
+    if a.point is .Some((w, x)) { if w == what { return .Some(x.to_u64()) } }
+    .None
+}

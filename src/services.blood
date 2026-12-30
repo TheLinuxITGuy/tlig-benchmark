@@ -1,0 +1,125 @@
+/// System services: systemd, OpenRC, runit or dinit, whichever is running.
+namespace tlig
+
+@derive(Copy, Eq, Show)
+pub enum Init { Systemd, OpenRc, Runit, Dinit, Unknown }
+
+pub fn Init.name(i: Init) -> str {
+    match i { .Systemd => "systemd", .OpenRc => "OpenRC", .Runit => "runit", .Dinit => "dinit", .Unknown => "Unknown" }
+}
+
+pub fn init_system() -> Init needs { std.sys.Fs } {
+    if exists("/run/systemd/system") { .Systemd }
+    else if exists("/run/openrc") { .OpenRc }
+    else if exists("/run/runit") || exists("/etc/runit/runsvdir") { .Runit }
+    else if exists("/run/dinitctl") { .Dinit }
+    else { .Unknown }
+}
+
+@derive(Eq, Show)
+pub struct Service {
+    name: str = "",
+    description: str = "",
+    state: str = "",
+    detail: str = "",
+    /// Such as enabled, disabled or static.
+    startup: str = "",
+    /// Runs in the user's own session, so changing it needs no password.
+    user: bool = false,
+}
+
+pub fn list_services() -> Vec<Service> needs { Host } fails { Failure } {
+    match init_system() {
+        .Systemd => {
+            let v = systemd_services(false)?
+            // There is no session of the user's own in a container, for example.
+            if (try systemd_services(true)) is .Ok(mine) { v.append_move(mine.clone()) }
+            v
+        }
+        .OpenRc => parse_openrc(run(["rc-status", "--all", "--nocolor"])?)
+        .Runit => {
+            let v: Vec<Service> = []
+            for dir in ["/run/runit/service", "/var/service"] {
+                for d in names_in(dir) { v.push(Service { state: line_of("$dir/$d/supervise/stat") ?? "unknown", startup: "enabled", name: d.clone() }) }
+            }
+            v
+        }
+        .Dinit => {
+            let v: Vec<Service> = []
+            for l in run(["dinitctl", "list"])?.lines() {
+                let .Some((st, rest)) = cut(l, "]") else { continue }
+                let words = rest.split_whitespace()
+                if words.is_empty() { continue }
+                v.push(Service { name: words[0].clone(), state: if st.contains("[[+") || st.contains("{+") { "active" } else { "inactive" } })
+            }
+            v
+        }
+        .Unknown => fail Failure { message: "No supported service manager is running. TLIG Benchmark knows systemd, OpenRC, runit and dinit." }
+    }
+}
+
+fn systemd_services(user: bool) -> Vec<Service> needs { Host } fails { Failure } {
+    let scope = if user { "--user" } else { "--system" }
+    let units = run(["systemctl", scope.clone(), "list-units", "--type=service", "--all", "--output=json", "--no-pager"])?
+    let files = written(["systemctl", scope.clone(), "list-unit-files", "--type=service", "--output=json", "--no-pager"])
+    parse_systemd(units, files, user)
+}
+
+@derive(std.Json)
+struct Unit { unit: str = "", load: str = "", active: str = "", sub: str = "", description: str = "" }
+
+@derive(std.Json)
+struct UnitFile { unit_file: str = "", state: str = "" }
+
+pub fn parse_systemd(units: str, files: str, user: bool) -> Vec<Service> {
+    let startup: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let list = try { std.json.decode<Vec<UnitFile>>(files)? } catch { std.json.Bad { .. } => [] }
+    list.sort_by { a, b => std.text.cmp(a.unit_file, b.unit_file) }
+    for f in list { startup.insert(f.unit_file.clone(), f.state.clone()) }
+    let v: Vec<Service> = []
+    let loaded = try { std.json.decode<Vec<Unit>>(units)? } catch { std.json.Bad { .. } => [] }
+    for u in loaded {
+        if u.load == "not-found" { continue }
+        v.push(Service { startup: startup.remove(u.unit) ?? "", description: u.description.clone(), state: u.active.clone(), detail: u.sub.clone(), name: u.unit.clone(), user })
+    }
+    // Installed but not loaded, so the first list leaves them out.
+    for (name, state) in startup.entries() {
+        if !name.is_empty() { v.push(Service { name: name.clone(), startup: state.clone(), state: "inactive", detail: "dead", user }) }
+    }
+    v
+}
+
+pub fn parse_openrc(s: str) -> Vec<Service> {
+    let level = ""
+    let v: Vec<Service> = []
+    for l in s.lines() {
+        if after(l, "Runlevel: ") is .Some(r) { level = r.trim() }
+        else if cut(l, "[") is .Some((name, st)) { v.push(Service { name: name.trim(), state: st.replace("]", " ").trim(), startup: level.clone() }) }
+    }
+    v
+}
+
+/// systemd asks for the password itself; the others go through `pkexec`.
+pub fn service_act(s: Service, action: str) needs { Host } fails { Failure } {
+    let n = s.name.clone()
+    let argv: Vec<str> = match init_system() {
+        .Systemd => ["systemctl", if s.user { "--user" } else { "--system" }, action.clone(), "--", n]
+        .OpenRc => match action {
+            "enable" => ["pkexec", "rc-update", "add", n]
+            "disable" => ["pkexec", "rc-update", "del", n]
+            _ => ["pkexec", "rc-service", n, action.clone()]
+        }
+        .Runit => {
+            if action == "enable" || action == "disable" { fail Failure { message: "Enable or disable runit services by linking them in your service directory." } }
+            ["pkexec", "sv", action.clone(), n]
+        }
+        .Dinit => ["pkexec", "dinitctl", action.clone(), n]
+        .Unknown => fail Failure { message: "No supported service manager is running." }
+    }
+    let _ = run(argv)?
+}
+
+pub fn service_log(s: Service) -> str needs { Host } fails { Failure } {
+    if init_system() != .Systemd { fail Failure { message: "Logs are only available with systemd." } }
+    run(["journalctl", if s.user { "--user-unit" } else { "--unit" }, s.name.clone(), "-n", "80", "--no-pager", "-o", "short"])?
+}

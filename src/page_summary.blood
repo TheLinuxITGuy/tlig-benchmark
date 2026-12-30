@@ -1,0 +1,206 @@
+/// The Summary page.
+namespace tlig
+
+/// How far up the clock meter goes: the share of the top speed.
+fn clock_share(s: Snapshot) -> Option<f32> {
+    let .Some(now) = s.cpu.mhz else { return .None }
+    let .Some(top) = s.cpu.max_mhz else { return .None }
+    .Some(now / top * 100.0)
+}
+
+/// Network and disk rates have no ceiling, so their meters are logarithmic: each tenth is about 4
+/// times more. Full is 1 GB/s and up.
+pub fn rate_share(bps: f32) -> f32 { std.f32.clamp((std.f32.log10(std.f32.max(bps, 1.0)) - 3.0) / 6.0 * 100.0, 0.0, 100.0) }
+pub fn rate_share_of(v: Option<f32>) -> Option<f32> { if v is .Some(x) { .Some(rate_share(x)) } else { .None } }
+pub fn watts_share(w: f32) -> f32 { w / (if w > 100.0 { 300.0 } else { 100.0 }) * 100.0 }
+
+pub fn pct_or(v: Option<f32>) -> str { if v is .Some(x) { pct_text(x) } else { "—" } }
+pub fn rate_or(v: Option<f32>, bits: bool) -> str { if v is .Some(x) { rate_text(x, bits) } else { "—" } }
+pub fn mhz_or(v: Option<f32>) -> str { if v is .Some(x) { mhz_text(x) } else { "—" } }
+pub fn watts_or(v: Option<f32>) -> str { if v is .Some(x) { watts_text(x) } else { "—" } }
+pub fn temp_or(v: Option<f32>, f: bool) -> str { if v is .Some(x) { temp_text(x, f) } else { "—" } }
+pub fn bytes_or(v: Option<u64>) -> str { if v is .Some(x) { bytes_text(x) } else { "—" } }
+pub fn text_or(v: Option<str>) -> str { if v is .Some(x) { x.clone() } else { "—" } }
+/// A reading, or why there is none.
+pub fn reading(r: Reading<f32>, show: (f32) -> str) -> str { if r is .Ok(x) { show(x) } else { r.missing() } }
+
+pub fn cpu_graph(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let p = a.palette
+    let all: Vec<Series> = [
+        Series { name: a.t("Usage"), metric: .CpuUsage, color: p.cpu, fill: true },
+        Series { name: a.t("Kernel"), metric: .CpuKernel, color: p.kernel, fill: true },
+    ]
+    // The temperature line has its own scale from 0 to 110 degrees, so its value is in the name.
+    if a.shown().hotspot() is .Some(t) { all.push(Series { name: "${a.t("Temperature")} (${temp_text(t, a.settings.fahrenheit)})", metric: .HeatShare, color: p.temp }) }
+    graph(mut v, a, "cpu", Graph { label: a.t("Processor"), w, h, color: p.cpu, scale: .To(100.0) }, all)
+}
+
+pub fn memory_graph(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let p = a.palette
+    graph(mut v, a, "memory", Graph { label: a.t("Memory"), w, h, color: p.mem, scale: .Around(a.shown().mem.total.to_f32() * 0.02), axis: .Bytes }, [Series { name: a.t("In use"), metric: .MemoryUsed, color: p.mem, fill: true }])
+}
+
+pub fn power_line(a: State, s: Snapshot) -> str {
+    let v: Vec<str> = []
+    if !s.power.batteries.is_empty() {
+        v.push("${a.t("Battery")} ${fixed(s.power.batteries[0].percent.to_f64(), 0)}%")
+    } else if s.power.on_ac == .Some(true) { v.push(a.t("Mains power")) }
+    if !s.power.source.is_empty() { v.push(s.power.source.clone()) }
+    std.text.join(v, "   ")
+}
+
+struct Tile { dev: str, sign: str, name: str, value: str, pct: Option<f32>, c: ui.Color, sub: str }
+
+fn tiles(a: State, s: Snapshot) -> Vec<Tile> {
+    let p = a.palette
+    let bits = a.settings.bits
+    let out: Vec<Tile> = [
+        Tile { dev: "disks", sign: I_HARD_DRIVES, name: a.t("Disks"), value: pct_or(s.disk_busy()), pct: s.disk_busy(), c: p.disk, sub: "${a.t("Read")} ${rate_or(s.disk_read(), false)}   ${a.t("Write")} ${rate_or(s.disk_write(), false)}" },
+        Tile { dev: "nets", sign: I_GLOBE, name: a.t("Network"), value: rate_or(s.net_bps(), bits), pct: rate_share_of(s.net_bps()), c: p.net, sub: "${a.t("Down")} ${rate_or(s.net_rx(), bits)}   ${a.t("Up")} ${rate_or(s.net_tx(), bits)}" },
+        Tile { dev: "power", sign: I_LIGHTNING, name: a.t("Power"), value: reading(s.power.watts, { x => watts_text(x) }), pct: if s.watts() is .Some(x) { .Some(watts_share(x)) } else { .None }, c: p.power, sub: power_line(a, s) },
+    ]
+    for i in 0..s.gpus.len() {
+        let g = s.gpus[i]
+        out.push(Tile { dev: "gpu$i", sign: I_GRAPHICS_CARD, name: "${a.t("Graphics")} $i", value: reading(g.busy, { x => pct_text(x) }), pct: g.busy.get(), c: p.gpu, sub: g.name.clone() })
+    }
+    for i in 0..s.npus.len() {
+        let g = s.npus[i]
+        out.push(Tile { dev: "npu$i", sign: I_BRAIN, name: "NPU $i", value: reading(g.busy, { x => pct_text(x) }), pct: g.busy.get(), c: p.npu, sub: g.name.clone() })
+    }
+    out.push(Tile { dev: "temps", sign: I_THERMOMETER_SIMPLE, name: a.t("Temperature"), value: temp_or(s.hotspot(), a.settings.fahrenheit), pct: if s.hotspot() is .Some(x) { .Some(heat_share(x)) } else { .None }, c: p.temp, sub: a.t(s.thermal_state()) })
+    if s.pressure is .Some(x) {
+        out.push(Tile { dev: "pressure", sign: I_GAUGE, name: a.t("Pressure"), value: pct_text(x.most()), pct: .Some(x.most()), c: p.kernel, sub: "CPU ${whole_pct(.Some(x.cpu))}   ${a.t("Memory")} ${whole_pct(.Some(x.memory))}   ${a.t("Disks")} ${whole_pct(.Some(x.io))}" })
+    }
+    out
+}
+
+fn tile(mut v: ui.View<Msg>, a: State, x: Tile, w: f32) {
+    let p = a.palette
+    let line = mix(p.line, x.c, 0.4)
+    let style = v.style(ui.Style { radius: 10.0, bg: .Some(mix(p.card, x.c, 0.07)), border_w: 1.0, border: .Some(line), hover_border: .Some(x.c), pressed_border: .Some(x.c) })
+    let inner = w - 26.0
+    v.stack(x.dev, ui.Box { w: px(w), h: px(88.0), pad: ui.Insets.all(13.0), style }) { mut v =>
+        draw_text(mut v, x.sign, ui.Rect { x: 13.0, y: 12.0, w: 22.0, h: 22.0 }, 18.0, x.c, SYMBOLS, .Left)
+        draw_text(mut v, x.name, ui.Rect { x: 39.0, y: 12.0, w: inner * 0.5, h: 22.0 }, 16.0, p.text, HEADING, .Left)
+        draw_text(mut v, x.value, ui.Rect { x: 13.0 + inner * 0.45, y: 12.0, w: inner * 0.55, h: 22.0 }, 14.5, x.c, MONO, .Right)
+        draw_text(mut v, x.sub, ui.Rect { x: 13.0, y: 37.0, w: inner, h: 18.0 }, 12.5, p.dim, BODY, .Left)
+        v.col("low", ui.Box { pad: ui.Insets { left: 0.0, top: 48.0, right: 0.0, bottom: 0.0 } }) { mut v => meter(mut v, a, x.name, x.pct, x.value, x.c, inner, 14.0, false) }
+    }
+    v.on_click(.Device(x.dev.clone()))
+    v.describe_label("${x.name} ${x.value}")
+}
+
+fn top_list(mut v: ui.View<Msg>, a: State, s: Snapshot, n: u64, w: f32) {
+    let p = a.palette
+    beside(mut v, "head") { mut v =>
+        title(mut v, a, "title", a.t("Top processes"), 19.0)
+        v.space()
+        words(mut v, "what", "CPU / RAM", 12.5, p.dim)
+    }
+    let style = v.style(ui.Style { radius: 3.0, border_w: 1.0, border: .Some(ui.Color.clear()), hover_border: .Some(p.accent), pressed_border: .Some(p.accent) })
+    v.col("rows", ui.Box { gap: 2.0 }) { mut v =>
+        for i in s.top_by_cpu(n) {
+            let q = s.procs[i]
+            v.stack_ix(q.pid.to_u64(), ui.Box { w: px(w), h: px(22.0), style }) { mut v =>
+                draw_box(mut v, 0.0, 0.0, w * std.f32.min(std.f32.sqrt(q.cpu / 100.0), 1.0), 22.0, mix(p.card, p.cpu, 0.16), 3.0)
+                draw_text(mut v, q.facts.name, ui.Rect { x: 6.0, y: 0.0, w: w - 152.0, h: 22.0 }, 14.0, p.text, BODY, .Left)
+                draw_text(mut v, pct_text(q.cpu), ui.Rect { x: w - 148.0, y: 0.0, w: 60.0, h: 22.0 }, 12.5, p.cpu, MONO, .Right)
+                draw_text(mut v, bytes_text(q.mem), ui.Rect { x: w - 88.0, y: 0.0, w: 84.0, h: 22.0 }, 12.5, p.dim, MONO, .Right)
+            }
+            v.on_click(.Select(q.id()))
+            v.describe_label("${q.facts.name} ${pct_text(q.cpu)} ${bytes_text(q.mem)}")
+        }
+    }
+}
+
+fn summary_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let s = a.shown()
+    let f = a.settings.fahrenheit
+    let wide = r.w > 860.0
+    let tiles_h = 88.0 * (if wide { 2.0 } else { 4.0 }) + 20.0
+    let top_h = std.f32.clamp(r.h - tiles_h - 190.0 - 34.0, 270.0, 460.0)
+    let list_w = 366.0f32
+    let columns_w = 40.0 * 4.0 + 14.0 * 3.0 + 26.0
+    let together = r.w > 520.0
+    let graph_w = if !together { r.w } else if wide { r.w - columns_w - list_w - 20.0 } else { r.w - columns_w - 10.0 }
+    scrolling(mut v, "scroll", 10.0) { mut v =>
+        v.row("top", ui.Box { gap: 10.0 }) { mut v =>
+            if together {
+                card(mut v, a, "levels", columns_w) { mut v =>
+                    v.row("columns", ui.Box { h: px(top_h), gap: 14.0 }) { mut v =>
+                        let hot = s.hotspot()
+                        for (n, value, shown, c) in [
+                            ("CPU", s.cpu.usage, whole_pct(s.cpu.usage), p.cpu),
+                            ("Clock", clock_share(s), if s.cpu.mhz is .Some(m) { "${fixed(m.to_f64() / 1000.0, 1)}G" } else { "—" }, p.kernel),
+                            ("Temp", if hot is .Some(t) { Option<f32>.Some(heat_share(t)) } else { .None }, if hot is .Some(t) { "${fixed((if f { t * 1.8 + 32.0 } else { t }).to_f64(), 0)}°" } else { "—" }, p.temp),
+                            ("GPU", s.gpu_busy(), whole_pct(s.gpu_busy()), p.gpu),
+                        ] {
+                            v.stack(n, ui.Box { w: px(40.0), h: px(top_h) }) { mut v =>
+                                draw_text(mut v, a.t(n), ui.Rect { x: -6.0, y: 0.0, w: 52.0, h: 20.0 }, 12.5, c, BOLD, .Center)
+                                draw_text(mut v, shown, ui.Rect { x: -6.0, y: top_h - 22.0, w: 52.0, h: 20.0 }, 12.5, c, MONO, .Center)
+                                v.col("bar", ui.Box { pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 } }) { mut v => column(mut v, a, n, value, shown, c, 40.0, top_h - 50.0, n == "CPU" || n == "GPU") }
+                            }
+                        }
+                    }
+                }
+            }
+            card(mut v, a, "processor", graph_w) { mut v =>
+                let gw = graph_w - 26.0
+                v.col("inner", ui.Box { h: px(top_h), gap: 6.0 }) { mut v =>
+                    beside(mut v, "head") { mut v =>
+                        title(mut v, a, "title", a.t("Processor"), 19.0)
+                        v.space()
+                        num(mut v, "value", pct_or(s.cpu.usage), 19.0, p.cpu)
+                    }
+                    cpu_graph(mut v, a, gw, top_h - 64.0)
+                    beside(mut v, "legend") { mut v =>
+                        legend(mut v, a, "Usage", p.cpu)
+                        legend(mut v, a, "Kernel", p.kernel)
+                        legend(mut v, a, "Temperature", p.temp)
+                        v.space()
+                        num(mut v, "speed", mhz_or(s.cpu.mhz), 13.0, p.dim)
+                    }
+                }
+            }
+            if wide {
+                card(mut v, a, "busiest", list_w) { mut v =>
+                    v.col("inner", ui.Box { h: px(top_h), gap: 8.0 }) { mut v => top_list(mut v, a, s, ((top_h - 34.0) / 24.0).to_u64(), list_w - 26.0) }
+                }
+            }
+        }
+        card(mut v, a, "memory", r.w) { mut v =>
+            v.row("inner", ui.Box { gap: 16.0 }) { mut v =>
+                v.col("level", ui.Box { w: px(56.0), gap: 4.0, align: .Center }) { mut v =>
+                    column(mut v, a, "Memory", s.mem.pct(), pct_or(s.mem.pct()), p.mem, 56.0, 128.0, false)
+                    num(mut v, "value", pct_or(s.mem.pct()), 12.5, p.mem)
+                }
+                v.col("graph", ui.Box { gap: 6.0 }) { mut v =>
+                    beside(mut v, "head") { mut v =>
+                        title(mut v, a, "title", a.t("Memory"), 19.0)
+                        v.space()
+                        num(mut v, "value", "${bytes_text(s.mem.used)} / ${bytes_text(s.mem.total)}", 14.0, p.text)
+                    }
+                    memory_graph(mut v, a, r.w - 26.0 - 72.0, 92.0)
+                    beside(mut v, "numbers") { mut v =>
+                        for (k, x) in [("Available", s.mem.available), ("Cached", s.mem.cached), ("Swap", s.mem.swap_used)] {
+                            words(mut v, k, a.t(k), 13.0, p.dim)
+                            num(mut v, "$k-value", bytes_text(x), 13.0, p.text)
+                            gap(mut v, "$k-gap", 12.0)
+                        }
+                    }
+                }
+            }
+        }
+        let all = tiles(a, s)
+        let n = if wide { 3u64 } else if r.w > 520.0 { 2 } else { 1 }
+        let w = (r.w - 10.0 * (n - 1).to_f32()) / n.to_f32()
+        let i = 0u64
+        while i < all.len() {
+            v.row_at("tiles", i, ui.Box { gap: 10.0 }) { mut v =>
+                for k in i..std.num.min(i + n, all.len()) { tile(mut v, a, all[k], w) }
+            }
+            i += n
+        }
+    }
+}

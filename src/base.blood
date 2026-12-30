@@ -1,0 +1,297 @@
+/// What everything else is built on: failures as one line of text, paths and files, running
+/// programs, and sizes and times in words.
+namespace tlig
+
+pub const APP_ID: str = "io.github.thelinuxitguy.TligBenchmark"
+pub const BIN: str = "tlig-benchmark"
+/// Must be the version in `package.blood`; a test checks it.
+pub const VERSION: str = "0.2.0"
+pub const REPOSITORY: str = "https://github.com/TheLinuxITGuy/tlig-benchmark"
+
+/// Access to this computer, as every part that touches it needs it.
+pub bundle Host = { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, Kernel }
+
+/// Why something didn't work, in words for the user.
+@derive(Eq)
+pub struct Failure { message: str }
+
+impl Show for Failure {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// A `Failure` that says what couldn't be done and what the system answered.
+pub fn Failure.io(doing: str, e: std.sys.IoError) -> Failure {
+    Failure { message: "$doing: ${e.kind.message()}" }
+}
+
+/// Writes one line to standard output right away. Nobody may be reading any more, which is no
+/// reason to stop the work.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// `s` without `prefix`, or nothing if it starts differently.
+pub fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len..s.len].clone()) } else { .None }
+}
+
+/// The text before and after the first `sep`.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let at = try { s.find(sep)? } catch { NotFound {} => return .None }
+    .Some((s[0..at].clone(), s[at + sep.len..s.len].clone()))
+}
+
+/// The text before and after the last `sep`.
+pub fn cut_last(s: str, sep: str) -> Option<(str, str)> {
+    let at = try { s.rfind(sep)? } catch { NotFound {} => return .None }
+    .Some((s[0..at].clone(), s[at + sep.len..s.len].clone()))
+}
+
+pub fn parse_number(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+pub fn parse_real(s: str) -> Option<f32> {
+    try { .Some(std.num.parse_f32(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn parse_double(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// A number in base 8 or 16.
+pub fn parse_base(s: str, base: u8) -> Option<u64> {
+    try { .Some(std.num.parse_u64_radix(s, base)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// The text after the first line that starts with `key`, without spaces around it.
+pub fn value_of(text: str, key: str) -> Option<str> {
+    for l in text.lines_views() {
+        if l.starts_with(key) { return .Some(l[key.len..l.len].trim()) }
+    }
+    .None
+}
+
+/// The numbers in a line, leaving out what isn't one.
+pub fn numbers(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in s.words_views() { if parse_number(w) is .Some(n) { out.push(n) } }
+    out
+}
+
+/// How much more `b` is than `a`; counters that went back count as nothing.
+pub fn gain(a: u64, b: u64) -> u64 { if b > a { b - a } else { 0 } }
+
+pub fn limit(v: f32, low: f32, high: f32) -> f32 { if v < low { low } else if v > high { high } else { v } }
+
+/// The part of a path or an address after its last slash.
+pub fn last_part(path: str) -> str {
+    if cut_last(path, "/") is .Some((_, name)) { name.clone() } else { path.clone() }
+}
+
+/// `s` with spaces up to `width` columns: before it, or after it if `left`.
+pub fn padded(s: str, width: u64, left: bool) -> str {
+    let have = s.str_width()
+    let room = " ".repeat(if have < width { width - have } else { 0 })
+    if left { "$s$room" } else { "$room$s" }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+pub fn join(dir: str, name: str) -> str { std.path.join_in(.Posix, dir, name) }
+
+pub fn parent(path: str) -> Option<str> {
+    try { .Some(std.path.parent_in(.Posix, path)?) } catch { NotFound {} => .None }
+}
+
+/// What is at `path`, following symlinks.
+fn target(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The size of a file, or nothing if there is no file at `path`.
+pub fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if target(path) is .Some(s) { if s.kind is .File { return .Some(s.len) } }
+    .None
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { file_size(path) is .Some(_) }
+
+/// Whether anything is at `path`; a symlink to nothing doesn't count.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { target(path) is .Some(_) }
+
+/// The whole file as text, or nothing if it can't be read. Bytes that aren't text become `�`.
+pub fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// A short file in `/proc` or `/sys`, without the line end.
+pub fn line_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(s) = read(path) else { return .None }
+    .Some(s.trim())
+}
+
+/// A file that holds one number.
+pub fn number_in(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(s) = line_of(path) else { return .None }
+    parse_number(s)
+}
+
+/// A file that holds one number, perhaps with a fraction or a minus sign.
+pub fn real_in(path: str) -> Option<f32> needs { std.sys.Fs } {
+    let .Some(s) = line_of(path) else { return .None }
+    parse_real(s)
+}
+
+/// The last part of the path that a link points to.
+pub fn link_name(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(to) = link_to(path) else { return .None }
+    .Some(last_part(to))
+}
+
+pub fn link_to(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The names in a folder, sorted.
+pub fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = entries.map { e => e.name.clone() }
+    names.sort()
+    names
+}
+
+/// Writes a file so that a crash can't leave half of it behind.
+pub fn write_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent(path) is .Some(d) { std.sys.Fs.make_dir_all(d)? }
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+/// Removes a file if it is there.
+pub fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// `path` from the root, so that it stays valid for a program that starts elsewhere.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return path.clone() }
+    let here = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return path.clone() }
+    join(here, path)
+}
+
+// ---------------------------------------------------------------------------
+// The user's folders
+// ---------------------------------------------------------------------------
+
+/// The environment, for the threads that can't ask for it.
+pub struct Vars { map: Map<str, str> = Map.new() }
+
+pub fn Vars.load() -> Vars needs { std.sys.Env } {
+    let vars = Vars {}
+    for (k, v) in std.sys.Env.vars() { vars.map.insert(k.clone(), v.clone()) }
+    vars
+}
+
+/// A variable that is set and not empty.
+pub fn Vars.get(v: Vars, name: str) -> Option<str> {
+    let .Some(s) = v.map.get_cloned_str(name) else { return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Whether a program can be run by its name.
+pub fn Vars.has_cmd(v: Vars, name: str) -> bool needs { std.sys.Fs } {
+    (v.get("PATH") ?? "/usr/local/bin:/usr/bin:/bin").split(":").any({ dir => is_file(join(dir, name)) })
+}
+
+pub fn Vars.home(v: Vars) -> str { v.get("HOME") ?? "/root" }
+
+/// An XDG folder: `$name`, or `fallback` in the home folder. A relative path is not valid there.
+pub fn Vars.dir(v: Vars, name: str, fallback: str) -> str {
+    let set = v.get(name) ?? ""
+    if set.starts_with("/") { set } else { join(v.home(), fallback) }
+}
+
+pub fn Vars.config_home(v: Vars) -> str { v.dir("XDG_CONFIG_HOME", ".config") }
+pub fn Vars.state_home(v: Vars) -> str { v.dir("XDG_STATE_HOME", ".local/state") }
+pub fn Vars.config(v: Vars) -> str { join(v.config_home(), BIN) }
+pub fn Vars.data(v: Vars) -> str { join(v.dir("XDG_DATA_HOME", ".local/share"), BIN) }
+pub fn Vars.cache(v: Vars) -> str { join(v.dir("XDG_CACHE_HOME", ".cache"), BIN) }
+pub fn Vars.recordings(v: Vars) -> str { join(v.data(), "recordings") }
+pub fn Vars.skins(v: Vars) -> str { join(v.data(), "skins") }
+
+// ---------------------------------------------------------------------------
+// Running programs
+// ---------------------------------------------------------------------------
+
+/// Whether a program is installed.
+pub fn has_cmd(name: str) -> bool needs { std.sys.Fs } {
+    ["/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin"].any { dir => is_file(join(dir, name)) }
+}
+
+/// How a child's streams are connected when nothing goes in and `stdout` and `stderr` go there.
+pub fn streams(move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true }
+}
+
+/// Runs a program and returns what it wrote to stdout if it succeeded.
+pub fn capture(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), streams(.Capture, .Null))?
+        let done = std.sys.IoChild.close(move child)?
+        if done.status == .Code(0) { .Some(done.stdout.clone()) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Runs a program and returns what it wrote, or a readable reason why it failed.
+pub fn run(argv: Vec<str>) -> str needs { std.sys.Process } fails { Failure } {
+    let full: Vec<str> = ["/usr/bin/env", "LC_ALL=C"]
+    full.append_cloned(argv)
+    let done = try {
+        let child = std.sys.spawn_io(std.sys.argv_command(full), streams(.Capture, .Capture))?
+        std.sys.IoChild.close(move child)?
+    } catch { e => fail Failure { message: "${argv[0]}: ${e.kind.message()}" } }
+    if done.status == .Code(0) { return done.stdout.clone() }
+    if done.status == .Code(127) { fail Failure { message: "${argv[0]} is not installed" } }
+    let why = done.stderr.trim()
+    fail Failure { message: if why.is_empty() { "${argv[0]} failed" } else { why } }
+}
+
+/// What a program wrote, whether or not it succeeded.
+pub fn written(argv: Vec<str>) -> str needs { std.sys.Process } {
+    let full: Vec<str> = ["/usr/bin/env", "LC_ALL=C"]
+    full.append_cloned(argv)
+    let done = try {
+        let child = std.sys.spawn_io(std.sys.argv_command(full), streams(.Capture, .Null))?
+        std.sys.IoChild.close(move child)?.stdout.clone()
+    }
+    // Without the program there is nothing to show, which callers handle.
+    if done is .Ok(text) { text.clone() } else { "" }
+}
+
+/// Starts a program that keeps running on its own, even after this one is closed.
+pub fn launch(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let how = std.sys.SpawnOptions { detached: true, own_group: true, ..streams(.Null, .Null) }
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), how)?
+        let_go(move child)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Lets a child finish on its own.
+pub fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+

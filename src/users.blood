@@ -1,0 +1,61 @@
+/// Who is logged in.
+namespace tlig
+
+pub struct Session {
+    id: str = "",
+    user: str = "",
+    uid: u64 = 0,
+    seat: str = "",
+    tty: str = "",
+    class: str = "",
+    remote: str = "",
+    kind: str = "",
+    since: str = "",
+    current: bool = false,
+}
+
+/// A text or number in a JSON object, as text.
+pub fn text_at(n: std.json.DocNode, key: str) -> str {
+    let .Some(v) = n.get(key) else { return "" }
+    if v.as_str() is .Some(s) { return s }
+    if v.as_u64() is .Some(x) { "$x" } else { "" }
+}
+
+pub fn list_sessions(vars: Vars) -> Vec<Session> needs { std.sys.Process } fails { Failure } {
+    let out: Vec<Session> = []
+    let .Some(text) = capture(["loginctl", "list-sessions", "--json=short", "--no-pager"]) else {
+        // Without logind or elogind, the system's own list of logins is all there is.
+        for l in run(["who"])?.lines() {
+            let f = l.split_whitespace()
+            while f.len() < 5 { f.push("") }
+            out.push(Session { user: f[0].clone(), tty: f[1].clone(), since: "${f[2]} ${f[3]}", remote: f[4].replace("(", "").replace(")", "") })
+        }
+        return out
+    }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail Failure { message: "loginctl gave an answer that isn't valid." } }
+    let me = vars.get("XDG_SESSION_ID") ?? ""
+    let i: u64 = 0
+    while doc.root().at(i) is .Some(s) {
+        i += 1
+        let id = text_at(s, "session")
+        let class = text_at(s, "class")
+        if class.starts_with("manager") { continue }
+        let p = written(["loginctl", "show-session", "-p", "Type", "-p", "RemoteHost", "-p", "Timestamp", "--", id.clone()])
+        out.push(Session {
+            user: text_at(s, "user"),
+            uid: parse_number(text_at(s, "uid")) ?? 0,
+            seat: text_at(s, "seat"),
+            tty: text_at(s, "tty"),
+            class,
+            kind: value_of(p, "Type=") ?? "",
+            remote: value_of(p, "RemoteHost=") ?? "",
+            since: value_of(p, "Timestamp=") ?? "",
+            current: id == me,
+            id,
+        })
+    }
+    out
+}
+
+pub fn sign_out(id: str) needs { std.sys.Process } fails { Failure } { let _ = run(["loginctl", "terminate-session", "--", id.clone()])? }
+pub fn lock_session(id: str) needs { std.sys.Process } fails { Failure } { let _ = run(["loginctl", "lock-session", "--", id.clone()])? }

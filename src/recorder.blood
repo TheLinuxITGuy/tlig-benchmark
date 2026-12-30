@@ -1,0 +1,175 @@
+/// Flight recorder files (`.tligtrace`): gzip-compressed JSON lines, one header followed by one
+/// snapshot per line. See docs/recordings.md.
+namespace tlig
+
+pub const EXTENSION: str = "tligtrace"
+const TRACE_FORMAT: str = "tlig-trace"
+const TRACE_VERSION: u64 = 1
+/// Stops a damaged or hostile file from filling memory.
+const MAX_BYTES: u64 = 2147483648
+const MAX_LINE: u64 = 8388608
+/// If the computer crashes, everything up to the last saved batch can still be replayed.
+const BATCH: u64 = 10
+
+@derive(Show, std.Json)
+pub struct TraceHeader {
+    format: str,
+    version: u64,
+    app: str,
+    created: f64,
+    interval_ms: u64,
+    cpu: str,
+}
+
+/// A recording being made. Every batch of frames is a complete gzip member of its own.
+pub struct Writer {
+    path: str,
+    frames: u64 = 0,
+    first: f64 = 0.0,
+    last: f64 = 0.0,
+    waiting: str = "",
+}
+
+fn cpu_name() -> str needs { std.sys.Fs } {
+    let info = read("/proc/cpuinfo") ?? ""
+    for l in info.lines_views() {
+        if l.starts_with("model name") { if cut(l, ":") is .Some((_, v)) { return v.trim().clone() } }
+    }
+    ""
+}
+
+pub fn Writer.create(folder: str, interval_ms: u64) -> Writer needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let created = now()
+    let stem = datetime(created, zone_at(created)).replace(":", "-").replace(" ", " at ")
+    // Two recordings in the same second must not overwrite each other.
+    let i: u64 = 0
+    let path = join(folder, "$stem.$EXTENSION")
+    loop {
+        let opened = try std.sys.Fs.open(path, .CreateNew)
+        match move opened {
+            .Ok(fd) => { std.sys.Fs.close(move fd)?; break }
+            .Err(e) => {
+                if !(e.kind is .Exists) || i >= 99 { fail e }
+            }
+        }
+        i += 1
+        path = join(folder, "$stem ($i).$EXTENSION")
+    }
+    let h = TraceHeader { format: TRACE_FORMAT, version: TRACE_VERSION, app: VERSION, created, interval_ms, cpu: cpu_name() }
+    Writer { path, waiting: "${std.json.encode(h)}\n" }
+}
+
+pub fn Writer.push(mut w: Writer, s: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept = s.clone()
+    // Command lines can hold passwords and paths, and people share recordings.
+    for p in mut kept.procs { p.facts = ProcFacts { name: p.facts.name.clone(), kernel: p.facts.kernel } }
+    w.waiting.push(std.json.encode(kept))
+    w.waiting.push("\n")
+    if w.frames == 0 { w.first = s.t }
+    w.last = s.t
+    w.frames += 1
+    if w.frames % BATCH == 0 { w.flush()? }
+}
+
+pub fn Writer.flush(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.waiting.is_empty() { return }
+    let packed = std.compress.gzip.compress_level(w.waiting, 1)
+    w.waiting = ""
+    let fd = std.sys.Fs.open(w.path, .Append)?
+    let wrote = try std.sys.Fs.write_all(fd, packed)
+    if wrote is .Err(e) { std.sys.Fs.close_quiet(move fd); fail e }
+    std.sys.Fs.close(move fd)?
+}
+
+pub fn Writer.seconds(w: Writer) -> f64 { w.last - w.first }
+
+/// Saves what is left and gives the file's name.
+pub fn Writer.finish(mut w: Writer) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.flush()?
+    w.path.clone()
+}
+
+pub struct Recording {
+    header: TraceHeader,
+    frames: Vec<Snapshot>,
+    path: str,
+    /// The file ended early, for example after a power cut.
+    cut_short: bool = false,
+}
+
+fn not_ours() -> Failure { Failure { message: "This isn't a TLIG Benchmark recording." } }
+
+pub fn Recording.load(path: str) -> Recording needs { std.sys.Fs } fails { Failure } {
+    let packed = try { std.sys.Fs.read(path)? } catch { e => fail Failure.io("Couldn't open $path", e) }
+    read_trace(packed, path)?
+}
+
+fn read_trace(packed: [u8], path: str) -> Recording fails { Failure } {
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_BYTES })
+    let out: Vec<u8> = []
+    let header: Option<TraceHeader> = .None
+    let frames: Vec<Snapshot> = []
+    let cut_short = false
+    let at: u64 = 0
+    let ended = false
+    while !ended {
+        // Unpack a piece, then take every whole line out of it.
+        if at < packed.len {
+            let step = try d.push_bounded(packed[at..std.num.min(at + 65536, packed.len)], 1048576, mut out)
+            match step {
+                .Ok((used, made)) => { at += used; if used == 0 && made == 0 { cut_short = true; ended = true } }
+                .Err(_) => { cut_short = true; ended = true }
+            }
+        } else {
+            let step = try d.finish_bounded(1048576, mut out)
+            match step {
+                .Ok(made) => if made == 0 { ended = true }
+                .Err(_) => { cut_short = true; ended = true }
+            }
+        }
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i] != 10 { i += 1; continue }
+            let line = out[from..i]
+            from = i + 1
+            i += 1
+            if header is .None {
+                let h = try { std.json.decode_bytes<TraceHeader>(line)? } catch { std.json.Bad { .. } => fail not_ours() }
+                if h.format != TRACE_FORMAT { fail not_ours() }
+                if h.version > TRACE_VERSION { fail Failure { message: "This recording was made by a newer version. Update TLIG Benchmark to open it." } }
+                header = .Some(h)
+                continue
+            }
+            let read = try std.json.decode_bytes<Snapshot>(line)
+            match move read {
+                .Ok(s) => {
+                    // The clock went backwards (time sync): skip that sample.
+                    if s.t.is_finite() && (frames.is_empty() || s.t >= frames[frames.len() - 1].t) { frames.push(s) }
+                }
+                .Err(_) => { cut_short = true; ended = true; break }
+            }
+        }
+        if out.len() - from > MAX_LINE { cut_short = true; ended = true }
+        if from > 0 { out = out[from..].to_vec() }
+    }
+    let .Some(h) = header else { fail not_ours() }
+    if !out.is_empty() { cut_short = true }
+    if frames.is_empty() { fail Failure { message: "This recording is empty." } }
+    Recording { header: h, frames, path: path.clone(), cut_short }
+}
+
+pub struct SavedFile { path: str, bytes: u64, when: f64 }
+
+/// Saved recordings, newest first.
+pub fn saved(folder: str) -> Vec<SavedFile> needs { std.sys.Fs } {
+    let v: Vec<SavedFile> = []
+    for n in names_in(folder) {
+        if !n.ends_with(".$EXTENSION") { continue }
+        let path = join(folder, n)
+        if target(path) is .Some(s) { v.push(SavedFile { path, bytes: s.len, when: s.modified.ns.to_f64() / 1000000000.0 }) }
+    }
+    v.sort_by { a, b => if a.when > b.when { .Less } else if a.when < b.when { .Greater } else { .Equal } }
+    v
+}

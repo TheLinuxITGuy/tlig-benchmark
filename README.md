@@ -3,7 +3,7 @@
 ![GitHub License](https://img.shields.io/github/license/TheLinuxITGuy/tlig-benchmark?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 ![GitHub last commit](https://img.shields.io/github/last-commit/TheLinuxITGuy/tlig-benchmark?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 
-A system monitor, flight recorder and benchmark for Linux, written in Rust. See what your computer is doing, record it, play it back and measure how fast it is. Everything is free: no accounts, no ads, no paid version and no tracking. It follows your Omarchy theme and changes with it when you switch.
+A system monitor, flight recorder and benchmark for Linux, written in [Blood](https://github.com/anomalyco/blood). See what your computer is doing, record it, play it back and measure how fast it is. Everything is free: no accounts, no ads, no paid version and no tracking. It follows your Omarchy theme and changes with it when you switch.
 
 ![Summary](screenshots/summary.png)
 
@@ -35,7 +35,7 @@ A system monitor, flight recorder and benchmark for Linux, written in Rust. See 
 - **Phone view.** Watch the computer from your phone's browser over your own network. It is encrypted, needs a code from the screen, and is off until you turn it on.
 - **Screensaver** driven by how busy the computer is, and a live notification area icon.
 - **Honest readings.** A value that can't be measured says so. It is never shown as zero.
-- **Comfortable.** Nine color themes, high contrast, text up to 200%, keyboard control, screen reader names, and menus in English, Spanish, French, German and Portuguese.
+- **Comfortable.** Nine color themes, high contrast, text up to 200%, keyboard control, and menus in English, Spanish, French, German and Portuguese.
 
 | Default | Dials | Traces | Columns | Terminal | Porthole |
 |:---:|:---:|:---:|:---:|:---:|:---:|
@@ -49,7 +49,7 @@ Open a terminal, paste this with **Ctrl + Shift + V** and press Enter:
 curl -fsSL https://raw.githubusercontent.com/TheLinuxITGuy/tlig-benchmark/main/install.sh | bash
 ```
 
-It installs the build tools for your distro, downloads TLIG Benchmark into `~/tlig-benchmark`, builds it and installs it. Your password stays hidden while you type it. The first build takes a few minutes. After that, open **TLIG Benchmark** from your app launcher.
+It installs the build tools for your distro, downloads TLIG Benchmark into `~/tlig-benchmark`, builds it and installs it. Your password stays hidden while you type it. The first build also downloads the Blood compiler (about 80 MB) into that folder. After that, open **TLIG Benchmark** from your app launcher.
 
 <details>
 <summary>Manual install</summary>
@@ -59,20 +59,21 @@ It installs the build tools for your distro, downloads TLIG Benchmark into `~/tl
 **Arch** (also Omarchy)
 
 ```bash
-sudo pacman -S --needed git base-devel rust curl wayland libxkbcommon vulkan-icd-loader hwdata
+sudo pacman -S --needed git base-devel clang lld wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig vulkan-icd-loader curl unzip hwdata
 ```
 
-**Debian** (also Ubuntu)
+The window is drawn with Vulkan. If your computer has no Vulkan driver yet, add `vulkan-swrast`, which works everywhere.
+
+**Debian** (12 or newer, also Ubuntu 24.04 or newer)
 
 ```bash
-sudo apt update && sudo apt install -y git build-essential curl pkg-config libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers hwdata &&
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+sudo apt update && sudo apt install -y git build-essential clang-19 lld-19 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers curl unzip hwdata
 ```
 
-**Fedora**
+**Fedora** (41 or newer)
 
 ```bash
-sudo dnf install -y git gcc make curl pkgconf-pkg-config libwayland-client libxkbcommon libxkbcommon-x11 vulkan-loader mesa-vulkan-drivers hwdata rust cargo
+sudo dnf install -y git gcc make clang lld wayland-devel libxkbcommon-devel libxcb-devel freetype-devel harfbuzz-devel fontconfig-devel vulkan-loader mesa-vulkan-drivers curl unzip hwdata
 ```
 
 ### 2. Quick Launch
@@ -104,15 +105,17 @@ Your settings stay in `~/.config/tlig-benchmark`, and recordings, history and re
 
 | Problem | Fix |
 |---|---|
-| `cargo: command not found` | Run `. "$HOME/.cargo/env"` or open a new terminal |
-| Build needs a newer Rust (1.95+) | Run the `curl … rustup` line from the Debian step, then `make` again |
+| `Clang 19 or newer is missing` | Install the packages for your distro from the manual install. If your distro has no Clang 19, it is too old |
+| `a development package is missing` | Install the packages for your distro from the manual install, then run `make` again |
+| The window doesn't open | Install a Vulkan driver: `vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian, Ubuntu and Fedora |
 | A reading says **Access restricted** | Linux keeps it for administrators. [How to allow it](docs/linux-permissions.md) |
 | No password window for services or uninstalling | Install a polkit agent, such as `hyprpolkitagent` or `polkit-gnome` |
 | The phone can't open the page | Allow the port in your firewall: `sudo ufw allow 8686/tcp` |
 
 - **Without sudo:** `make install-user` and `make uninstall-user` use `~/.local`
 - **Packagers:** `make install` honours `DESTDIR=` and `PREFIX=`
-- **Tests:** `make test`
+- **Tests:** `make test`, and `make test-cli` for the finished program
+- **Updating from 0.1:** the folder `target` in `~/tlig-benchmark` was used by the old version. You can delete it to free some space
 
 </details>
 
@@ -145,6 +148,7 @@ tlig-benchmark --json             print every reading once
 
 - Network use per program counts TCP only, because Linux doesn't count the rest per program.
 - The phone's browser warns about the certificate, because your computer makes its own. The app shows a fingerprint you can compare.
+- On Wayland the popout sits in a corner of the screen. Right click it to choose which one.
 - Recordings are described in [docs/recordings.md](docs/recordings.md).
 
 >[!NOTE]

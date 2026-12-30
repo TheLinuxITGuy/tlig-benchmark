@@ -1,0 +1,50 @@
+namespace tlig
+
+fn put(mut r: Vec<u8>, at: u64, v: u64, size: u64) { for i in 0..size { r[at + i] = ((v >> (i * 8)) & 0xff).to_u8() } }
+
+test "memory modules from the firmware table" {
+    // Record type 17, 0x22 bytes, then its strings.
+    let r: Vec<u8> = std.Vec.filled(0x22, 0u8)
+    put(mut r, 0, 17, 1); put(mut r, 1, 0x22, 1)
+    put(mut r, 0x0c, 8192, 2)
+    put(mut r, 0x0e, 0x0d, 1); put(mut r, 0x10, 1, 1); put(mut r, 0x12, 0x22, 1); put(mut r, 0x17, 2, 1); put(mut r, 0x1a, 3, 1)
+    put(mut r, 0x15, 5600, 2); put(mut r, 0x20, 4800, 2)
+    let empty = r.clone()
+    put(mut empty, 0x0c, 0, 2)
+    let t = r.clone()
+    t.append_copy(std.bytes.of_str("DIMM 0\0Maker\0PART \0\0"))
+    t.append_copy(empty)
+    t.append_copy(std.bytes.of_str("DIMM 1\0\0"))
+    t.append_copy([127u8, 4, 0, 0, 0, 0])
+    let (m, slots) = parse_dmi(t)
+    assert m.len() == 1 && slots == 2
+    assert m[0] == (MemoryModule { size: 8589934592, kind: "DDR5", form: "SODIMM", speed: 4800, maker: "Maker", part: "PART", slot: "DIMM 0" })
+    // Truncated tables must not stop the program.
+    assert parse_dmi([17u8, 200, 0]).0.is_empty() && parse_dmi([17u8, 200, 0, 0, 9]).0.is_empty()
+}
+
+test "the Wi-Fi link in words" {
+    let r = wifi_rows("Connected to aa:bb (on wlan0)\n\tSSID: Home\n\tfreq: 5180.0\n\tsignal: -61 dBm\n\ttx bitrate: 866.7 MBit/s VHT\n")
+    assert r[0] == ("Network", "Home") && r[1] == ("Band", "5 GHz (5180 MHz)")
+    assert r[2] == ("Signal", "-61 dBm (good)") && r[3] == ("Send link speed", "866.7 Mbit/s")
+}
+
+test "drives and their health" {
+    let d = std.json.Value.parse(r#"{"mountpoints":["/home","/"],"fstype":"btrfs","fssize":"100","fsused":40,"children":[{"mountpoints":[null]},{"mountpoints":["/boot"],"fstype":"vfat"}]}"#)?
+    let v: Vec<Mount> = []
+    walk_mounts(d, mut v)
+    assert v.len() == 2 && v[0] == (Mount { path: "/", fs: "btrfs", size: 100, used: 40 }) && v[1].path == "/boot"
+}
+
+test "facts about this computer" {
+    provide { std.sys.Host, std.Unsafe } { provide { Raw, Nvml } { provide { Kernel.Live } {
+        let f = gather(Vars.load())
+        assert f.cpu.threads > 0 && f.cpu.model != ""
+        assert f.sections[0].title == "System" && f.sections[0].rows.len() >= 4
+    } } }
+}
+
+test "newer versions" {
+    assert newer("0.10.0", "0.9.9") && newer("1.0", "0.9")
+    assert !newer("0.1.0", "0.1.0") && !newer("", "0.1.0")
+}

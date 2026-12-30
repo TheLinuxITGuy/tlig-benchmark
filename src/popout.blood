@@ -1,0 +1,571 @@
+/// The popout: a small window without a border, drawn with a skin.
+namespace tlig
+
+const POPOUT_W: f32 = 300.0
+const CORNERS: [(str, str); 4] = [("top-right", "Top right"), ("top-left", "Top left"), ("bottom-right", "Bottom right"), ("bottom-left", "Bottom left")]
+
+pub enum PopMsg {
+    Skin(u64)
+    /// Show more or less.
+    Fold
+    Move { dx: f32, dy: f32 }
+    OpenApp
+    Corner(str)
+}
+
+/// What only the popout needs to know.
+pub struct Popout {
+    skins: Vec<Skin> = [],
+    skin: u64 = 0,
+    folded: bool = false,
+    /// The shape and picture behind everything, for skins that aren't a plain rectangle.
+    back: Option<ui.ImageId> = .None,
+    /// Where the window is, if programs may know and change that.
+    origin: Option<ui.app.Point> = .None,
+    /// On Wayland panels stay in a corner of the screen.
+    corner: str = "",
+    /// The corner was changed, so the window has to open again.
+    again: bool = false,
+}
+
+fn State.pop_update(mut a: State, m: PopMsg) {
+    match m {
+        .Skin(i) => { a.pop.skin = i; a.asks.push(.PopoutSkin) }
+        .Fold => a.pop.folded = !a.pop.folded
+        .Move { dx, dy } => { if a.pop.origin is .Some(o) { a.pop.origin = .Some(ui.app.Point { x: o.x + dx, y: o.y + dy }) } }
+        .OpenApp => a.asks.push(.Launch([]))
+        .Corner(c) => { a.pop.corner = c.clone(); a.pop.again = true; a.closing = true; a.asks.push(.PopoutCorner) }
+    }
+}
+
+fn skin_color(c: Option<Rgba>, or: ui.Color) -> ui.Color {
+    let .Some(x) = c else { return or }
+    ui.Color.from_rgb((x.r.to_u32() << 16) | (x.g.to_u32() << 8) | x.b.to_u32(), x.a.to_f32() / 255.0)
+}
+
+/// The colors of the app with those of the skin over them.
+pub fn skin_palette(base: Palette, k: Skin) -> Palette {
+    Palette {
+        card: skin_color(k.surfaces.tile, base.card)
+        bg: skin_color(k.surfaces.window, base.bg)
+        line: skin_color(k.surfaces.border, base.line)
+        text: skin_color(k.ink.primary, base.text)
+        dim: skin_color(k.ink.secondary, base.dim)
+        cpu: skin_color(k.ink.cpu, base.cpu)
+        mem: skin_color(k.ink.memory, base.mem)
+        gpu: skin_color(k.ink.gpu, base.gpu)
+        temp: skin_color(k.ink.thermal, base.temp)
+        disk: skin_color(k.ink.disk, base.disk)
+        net: skin_color(k.ink.network, base.net)
+        power: skin_color(k.ink.power, base.power)
+        glow: base.glow && k.glow > 0.0
+        ..base
+    }
+}
+
+/// How full the meter of a channel is, and its value.
+fn channel_reading(a: State, c: Channel) -> (Option<f32>, str) {
+    let s = a.latest
+    match c {
+        .Cpu => (s.cpu.usage, whole_pct(s.cpu.usage))
+        .Memory => (s.mem.pct(), whole_pct(s.mem.pct()))
+        .Gpu => (s.gpu_busy(), whole_pct(s.gpu_busy()))
+        .Thermal => {
+            let .Some(t) = s.hotspot() else { return (.None, "—") }
+            (.Some(t / 1.1), if a.settings.fahrenheit { "${fixed(t.to_f64() * 1.8 + 32.0, 0)}°F" } else { "${fixed(t.to_f64(), 0)}°C" })
+        }
+        .Disk => (rate_share_of(s.disk_bps()), rate_or(s.disk_bps(), false))
+        .Network => (rate_share_of(s.net_bps()), rate_or(s.net_bps(), a.settings.bits))
+        .Power => (s.watts(), watts_or(s.watts()))
+    }
+}
+
+fn channel_color(p: Palette, c: Channel) -> ui.Color {
+    match c { .Cpu => p.cpu, .Memory => p.mem, .Gpu => p.gpu, .Thermal => p.temp, .Disk => p.disk, .Network => p.net, .Power => p.power }
+}
+
+fn Skin.round(k: Skin) -> bool { !(k.shape is .Rectangle | .Capsule) }
+fn Skin.face(k: Skin) -> u8 { if k.typography.monospaced { MONO } else if k.typography.heading { HEADING } else { BODY } }
+fn Skin.line(k: Skin, part: f32) -> f32 { std.f32.ceil(k.typography.size * part * 1.4) }
+/// Where the content starts and how wide it is.
+fn Skin.inner(k: Skin) -> (f32, f32, f32) { if k.round() { (POPOUT_W * 0.17, POPOUT_W * 0.09, POPOUT_W * 0.66) } else { (k.metrics.padding, k.metrics.padding, POPOUT_W - k.metrics.padding * 2.0) } }
+fn Skin.columns(k: Skin) -> u64 { std.num.max(std.num.min(k.meters.columns, k.quadrants.len()), 1) }
+
+const METER_GAP: f32 = 6.0
+
+/// The line above a graph or bar.
+fn Skin.head(k: Skin) -> f32 { k.line(0.95) + 12.0 }
+/// One line of the process list.
+fn Skin.entry(k: Skin) -> f32 { k.line(1.0) + 11.5 }
+/// Room between the parts of the window.
+fn Skin.space(k: Skin) -> f32 { k.metrics.section_spacing + 6.0 }
+
+fn Skin.dial_size(k: Skin, w: f32) -> f32 { std.f32.min(w, if k.round() { 64.0 } else { 88.0 }) }
+
+/// How high one meter is with everything around it.
+fn Skin.cell_height(k: Skin, w: f32) -> f32 {
+    let m = k.meters
+    match m.style {
+        .Rows => k.typography.size * 1.5 + 4.0
+        .Gauge => 12.0 + k.line(0.9) + 3.0 + k.dial_size(w - 14.0) + 3.0 + k.line(0.95)
+        .Vertical => 12.0 + k.line(0.9) + 3.0 + m.height + 3.0 + k.line(0.95)
+        .Graph => 12.0 + k.head() + 3.0 + m.height
+        .Bars => 12.0 + k.head() + 3.0 + std.f32.max(m.height * 0.42, 8.0)
+    }
+}
+
+/// The size the window needs.
+pub fn Skin.window_size(k: Skin, folded: bool) -> ui.Size {
+    if k.round() { return ui.Size { w: POPOUT_W, h: POPOUT_W } }
+    let (_x, y, w) = k.inner()
+    let n = k.columns()
+    let cw = (w - METER_GAP * (n - 1).to_f32()) / n.to_f32()
+    let rows = (k.quadrants.len() + n - 1) / n
+    let h = y * 2.0 + rows.to_f32() * k.cell_height(cw) + METER_GAP * std.f32.max(rows.to_f32() - 1.0, 0.0)
+    if k.header.visible { h += 29.0 + k.metrics.header_gap }
+    if !folded {
+        let count = k.show.process_count.to_f32()
+        if k.show.processes { h += k.space() + 14.0 + count * k.entry() }
+        if k.show.footer { h += k.space() + 14.0 + k.line(0.85) + k.line(0.95) + 3.0 }
+    }
+    ui.Size { w: POPOUT_W, h: std.f32.ceil(h) }
+}
+
+/// One line of the skin's text.
+fn skin_text(mut v: ui.View<Msg>, k: Skin, key: str, s: str, part: f32, w: f32, c: ui.Color, align: ui.TextAlign) {
+    let h = k.line(part)
+    v.stack(key, ui.Box { w: px(w), h: px(h) }) { mut v => draw_text(mut v, s, ui.Rect { x: 0.0, y: 0.0, w, h }, k.typography.size * part, c, k.face(), align) }
+}
+
+fn popout_view(a: State, mut v: ui.View<Msg>) {
+    let k = a.pop.skins[a.pop.skin]
+    let p = a.palette
+    let size = k.window_size(a.pop.folded)
+    let (x, y, w) = k.inner()
+    v.stack("popout", ui.Box { w: px(size.w), h: px(size.h) }) { mut v =>
+        if a.pop.back is .Some(i) { v.image("back", size, i) } else {
+            let b = k.metrics.border_width
+            v.stack("back", ui.Box { w: px(size.w), h: px(size.h) }) { mut v => draw_frame(mut v, 0.0, 0.0, size.w, size.h, p.bg, k.metrics.corner_radius, b, p.line) }
+        }
+        let place = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+        v.col("content", ui.Box { w: px(size.w), h: px(size.h), style: place }) { mut v =>
+            if k.header.visible {
+                // A circle is narrower at the top.
+                let inset = if k.round() { w * 0.17 } else { 0.0 }
+                v.row("header", ui.Box { w: px(w), h: px(29.0), align: .Center, pad: ui.Insets { left: inset, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    let bw = if k.header.show_controls { 44.0f32 } else { 0.0 }
+                    skin_text(mut v, k, "title", k.header.title.clone() ?? "TLIG Benchmark", 1.12, w - inset * 2.0 - bw, p.text, .Left)
+                    if k.header.show_controls {
+                        control(mut v, p, if a.pop.folded { I_CARET_DOWN } else { I_CARET_UP }, "Show more or less", .Pop(.Fold))
+                        control(mut v, p, I_X, "Close", .Quit)
+                    }
+                }
+                v.spacer("header-gap", px(1.0), px(k.metrics.header_gap))
+            }
+            skin_meters(mut v, a, k, w)
+            if !a.pop.folded {
+                if k.show.processes { skin_processes(mut v, a, k, w) }
+                if k.show.footer { skin_footer(mut v, a, k, w) }
+            }
+        }
+        let place_now = a.pop.origin
+        let held = dragged(a, "popout")
+        let from = a.drag.clone()
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e => match e.kind {
+            .Down { button, .. } => if button is .Right { .Send(.Menu(Menu { x: e.x, y: e.y, items: popout_menu(a) })) } else { .Send(.Dragging(.Some(Drag { what: "popout", from: e.x, start: e.y }))) }
+            .Move => {
+                let .Some(d) = from else { return .Pass }
+                if !held || place_now is .None { return .Pass }
+                .Send(.Pop(.Move { dx: e.x - d.from, dy: e.y - d.start }))
+            }
+            .Up { .. } => .Send(.Dragging(.None))
+            .Cancel => .Send(.Dragging(.None))
+            _ => .Pass
+        } }
+    }
+    overlays(mut v, a, size)
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Escape, ui.Mods {}, if a.menu is .Some(_) { .CloseMenu } else { .Quit })
+    v.key(.Char { ch: 113 }, ctrl, .Quit)
+}
+
+fn popout_menu(a: State) -> Vec<MenuItem> {
+    let v: Vec<MenuItem> = []
+    for i in 0..a.pop.skins.len() { v.push(option_of(a.pop.skins[i].name, i == a.pop.skin, .Pop(.Skin(i)))) }
+    if !a.pop.corner.is_empty() {
+        v.push(MenuItem { label: "Position", mark: .Title })
+        for (id, name) in CORNERS { v.push(option_of(name, a.pop.corner == id, .Pop(.Corner(id.clone())))) }
+    }
+    v.push(MenuItem { label: "", mark: .Line })
+    v.push(item("Open TLIG Benchmark", .Pop(.OpenApp)))
+    v.push(item("Close", .Quit))
+    v
+}
+
+fn control(mut v: ui.View<Msg>, p: Palette, sign: str, name: str, msg: Msg) {
+    let style = v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.dim.with_alpha(0.2)) })
+    v.row(name, ui.Box { w: px(20.0), h: px(20.0), align: .Center, justify: .Center, style }) { mut v => icon(mut v, "icon", sign, 12.0, p.dim) }
+    v.on_click(msg.clone())
+    v.describe_label(name)
+}
+
+/// A frame of the skin.
+fn skin_tile(mut v: ui.View<Msg>, a: State, k: Skin, key: str, w: f32, h: f32, pad: f32, gap: f32, line: f32, body: (mut ui.View<Msg>) -> ()) {
+    let p = a.palette
+    let style = v.style(ui.Style { radius: k.metrics.tile_corner_radius, bg: .Some(p.card), border_w: line, border: .Some(p.line) })
+    v.col(key, ui.Box { w: px(w), h: px(h), gap, align: .Center, pad: ui.Insets.all(pad), style }) { mut v => body(mut v) }
+}
+
+fn skin_processes(mut v: ui.View<Msg>, a: State, k: Skin, w: f32) {
+    let p = a.palette
+    let s = a.latest
+    v.spacer("processes-gap", px(1.0), px(k.space()))
+    let n = k.show.process_count
+    let h = 14.0 + n.to_f32() * k.entry()
+    skin_tile(mut v, a, k, "processes", w, h, 7.0, 0.0, 1.0) { mut v =>
+        for i in s.top_by_cpu(n) {
+            v.row_ix(i, ui.Box { w: px(w - 16.0), h: px(k.entry()), align: .Center }) { mut v =>
+                skin_text(mut v, k, "name", s.procs[i].facts.name, 1.0, w - 90.0, p.text, .Left)
+                skin_text(mut v, k, "cpu", pct_text(s.procs[i].cpu), 1.0, 74.0, p.cpu, .Right)
+            }
+        }
+    }
+}
+
+fn skin_footer(mut v: ui.View<Msg>, a: State, k: Skin, w: f32) {
+    let p = a.palette
+    v.spacer("footer-gap", px(1.0), px(k.space()))
+    skin_tile(mut v, a, k, "footer", w, 14.0 + k.line(0.85) + k.line(0.95) + 3.0, 7.0, 3.0, 1.0) { mut v =>
+        v.row("values", ui.Box { w: px(w - 16.0), gap: 6.0 }) { mut v =>
+            let cw = (w - 28.0) / 3.0
+            for (c, color) in [(Channel.Disk, p.disk), (Channel.Network, p.net), (Channel.Power, p.power)] {
+                v.col(c.short(), ui.Box { w: px(cw), gap: 3.0 }) { mut v =>
+                    let (_part, shown) = channel_reading(a, c)
+                    skin_text(mut v, k, "name", a.t(c.short()), 0.85, cw, p.dim, .Left)
+                    skin_text(mut v, k, "value", shown, 0.95, cw, color, .Left)
+                }
+            }
+        }
+    }
+}
+
+fn channel_metric(c: Channel) -> (Metric, Scale) {
+    match c {
+        .Cpu => (.CpuUsage, .To(100.0))
+        .Memory => (.MemoryShare, .To(100.0))
+        .Gpu => (.AnyGpu, .To(100.0))
+        .Thermal => (.Heat, .To(110.0))
+        .Disk => (.DiskTotal, .Fit(100000.0))
+        .Network => (.NetTotal(.None), .Fit(100000.0))
+        .Power => (.Watts, .Fit(10.0))
+    }
+}
+
+fn skin_meters(mut v: ui.View<Msg>, a: State, k: Skin, w: f32) {
+    let p = a.palette
+    let m = k.meters
+    let n = k.columns()
+    let cw = (w - METER_GAP * (n - 1).to_f32()) / n.to_f32()
+    let h = k.cell_height(cw)
+    v.col("meters", ui.Box { w: px(w), gap: METER_GAP }) { mut v =>
+        let i = 0u64
+        while i < k.quadrants.len() {
+            v.row_ix(i, ui.Box { w: px(w), gap: METER_GAP }) { mut v =>
+                for j in i..std.num.min(i + n, k.quadrants.len()) {
+                    let c = k.quadrants[j]
+                    let color = channel_color(p, c)
+                    let (value, shown) = channel_reading(a, c)
+                    let name = a.t(c.short())
+                    let key = c.short()
+                    if m.style is .Rows {
+                        v.row(key, ui.Box { w: px(cw), h: px(h), gap: 4.0, align: .Center }) { mut v =>
+                            let lw = k.typography.size * 2.6
+                            let vw = k.typography.size * (if n == 1 { 5.4 } else { 4.6 })
+                            skin_text(mut v, k, "name", name, 0.92, lw, color, .Left)
+                            skin_segments(mut v, a, k, name, value, shown, color, std.f32.max(cw - lw - vw - 8.0, 20.0), k.typography.size * 0.85)
+                            skin_text(mut v, k, "value", shown, 0.85, vw, p.text, .Right)
+                        }
+                        continue
+                    }
+                    let iw = cw - 14.0
+                    skin_tile(mut v, a, k, key, cw, h, 6.0, 3.0, if p.card.a > 0.0 { 1.0 } else { 0.0 }) { mut v =>
+                        let alone = m.style is .Gauge | .Vertical
+                        if alone { skin_text(mut v, k, "name", name, 0.9, iw, color, .Center) } else {
+                            v.row("head", ui.Box { w: px(iw), h: px(k.head()), align: .Center }) { mut v =>
+                                skin_text(mut v, k, "name", name, 0.9, iw * 0.45, color, .Left)
+                                skin_text(mut v, k, "value", shown, 0.95, iw * 0.55, p.text, .Right)
+                            }
+                        }
+                        match m.style {
+                            .Gauge => {
+                                dial(mut v, a, "dial", value, color, k.dial_size(iw), DialStyle { start: m.start_angle, sweep: m.sweep_angle, ticks: m.major_ticks.to_u32(), arc: m.arc_width, needle: m.needle })
+                                v.describe_label("$name: $shown")
+                            }
+                            .Vertical => column(mut v, a, name, value, shown, color, std.f32.max(iw * 0.55, 14.0), m.height, c is .Cpu)
+                            .Graph => {
+                                let (metric, scale) = channel_metric(c)
+                                graph(mut v, a, "graph", Graph { label: name.clone(), w: iw, h: m.height, color, scale, small: true, grid: m.shows_grid }, [Series { name: name.clone(), metric, color, fill: true }])
+                            }
+                            _ => skin_segments(mut v, a, k, name, value, shown, color, iw, std.f32.max(m.height * 0.42, 8.0))
+                        }
+                        if alone { skin_text(mut v, k, "value", shown, 0.95, iw, p.text, .Center) }
+                    }
+                }
+            }
+            i += n
+        }
+    }
+}
+
+/// A meter with exactly as many segments as the skin asks for.
+fn skin_segments(mut v: ui.View<Msg>, a: State, k: Skin, name: str, value: Option<f32>, shown: str, c: ui.Color, w: f32, h: f32) {
+    let p = a.palette
+    let n = std.num.max(k.meters.segments, 1)
+    let space = std.f32.min(w / n.to_f32() * 0.25, 2.5)
+    let step = (w + space) / n.to_f32()
+    let lit = (value ?? 0.0) / 100.0 * n.to_f32()
+    let solid = p.bg.with_alpha(1.0)
+    v.stack("segments", ui.Box { w: px(w), h: px(h) }) { mut v =>
+        for i in 0..n {
+            let on = std.f32.clamp(lit - i.to_f32(), 0.0, 1.0)
+            let x = i.to_f32() * step
+            if on > 0.0 && p.glow { draw_box(mut v, x - 1.5, -1.5, step - space + 3.0, h + 3.0, c.with_alpha(0.1 * on), 2.0) }
+            draw_box(mut v, x, 0.0, step - space, h, mix(solid, c, k.meters.unlit + (1.0 - k.meters.unlit) * on), 1.0)
+        }
+    }
+    v.describe_range(std.f32.clamp(value ?? 0.0, 0.0, 100.0), 0.0, 100.0)
+    v.describe_label("$name: $shown")
+}
+
+// ---------------------------------------------------------------------------
+// The picture behind it
+// ---------------------------------------------------------------------------
+
+/// How far a point is inside a shape, in points; below zero it is outside.
+fn inside(shape: Shape, radius: f32, w: f32, h: f32, x: f32, y: f32) -> f32 {
+    match shape {
+        .Circle | .Ellipse => {
+            let (dx, dy) = (x - w / 2.0, y - h / 2.0)
+            w / 2.0 - std.f32.sqrt(dx * dx + dy * dy)
+        }
+        .Polygon { sides, points } => {
+            let n = if points.is_empty() { sides } else { points.len() }
+            let within = false
+            let near = 1.0e9f32
+            let (ax, ay) = corner_of(sides, points, n - 1, w, h)
+            for i in 0..n {
+                let (bx, by) = corner_of(sides, points, i, w, h)
+                if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax { within = !within }
+                let (ex, ey) = (bx - ax, by - ay)
+                let t = std.f32.clamp(((x - ax) * ex + (y - ay) * ey) / std.f32.max(ex * ex + ey * ey, 0.0001), 0.0, 1.0)
+                let (dx, dy) = (x - ax - ex * t, y - ay - ey * t)
+                near = std.f32.min(near, dx * dx + dy * dy)
+                ax = bx
+                ay = by
+            }
+            if within { std.f32.sqrt(near) } else { 0.0 - std.f32.sqrt(near) }
+        }
+        _ => {
+            let r = if shape is .Capsule { std.f32.min(w, h) / 2.0 } else { radius }
+            let qx = std.f32.abs(x - w / 2.0) - w / 2.0 + r
+            let qy = std.f32.abs(y - h / 2.0) - h / 2.0 + r
+            let (ox, oy) = (std.f32.max(qx, 0.0), std.f32.max(qy, 0.0))
+            r - std.f32.sqrt(ox * ox + oy * oy) - std.f32.min(std.f32.max(qx, qy), 0.0)
+        }
+    }
+}
+
+fn corner_of(sides: u64, points: Vec<(f32, f32)>, i: u64, w: f32, h: f32) -> (f32, f32) {
+    if !points.is_empty() { return (points[i].0 * w, points[i].1 * h) }
+    let t = i.to_f32() / std.num.max(sides, 3).to_f32() * 6.2831853 - 1.5707963
+    (w / 2.0 + std.f32.cos(t) * w / 2.0, h / 2.0 + std.f32.sin(t) * h / 2.0)
+}
+
+/// Which pixel of a picture belongs at a point of the window.
+fn pixel_at(iw: f32, ih: f32, w: f32, h: f32, fit: ImageFit, x: f32, y: f32) -> Option<(u64, u64)> {
+    let (u, z) = match fit {
+        .Stretch => (x / w * iw, y / h * ih)
+        .Tile => (x - std.f32.floor(x / iw) * iw, y - std.f32.floor(y / ih) * ih)
+        .Fit => { let k = std.f32.min(w / iw, h / ih); ((x - w / 2.0) / k + iw / 2.0, (y - h / 2.0) / k + ih / 2.0) }
+        .Fill => { let k = std.f32.max(w / iw, h / ih); ((x - w / 2.0) / k + iw / 2.0, (y - h / 2.0) / k + ih / 2.0) }
+    }
+    if u < 0.0 || z < 0.0 || u >= iw || z >= ih { return .None }
+    .Some((u.to_u64(), z.to_u64()))
+}
+
+/// Draws the shape, color, picture and border of a skin, `sharp` pixels for each point.
+pub fn skin_back(k: Skin, p: Palette, img: Option<image.Image>, size: ui.Size, sharp: f32) -> Picture {
+    let (w, h) = ((size.w * sharp).to_u64(), (size.h * sharp).to_u64())
+    let out: Vec<u8> = []
+    out.reserve(w * h * 4)
+    let border = k.metrics.border_width
+    for py in 0..h {
+        for px in 0..w {
+            let (x, y) = ((px.to_f32() + 0.5) / sharp, (py.to_f32() + 0.5) / sharp)
+            let deep = inside(k.shape, k.metrics.corner_radius, size.w, size.h, x, y)
+            let cover = std.f32.clamp(deep * sharp + 0.5, 0.0, 1.0)
+            if cover <= 0.0 { for _i in 0u64..4 { out.push(0) }; continue }
+            let q = p.bg
+            let alpha = p.bg.a
+            if img is .Some(i) {
+                if pixel_at(i.w.to_f32(), i.h.to_f32(), size.w, size.h, k.surfaces.image_fit, x, y) is .Some((u, z)) {
+                    let at = (z * i.w.to_u64() + u) * 4
+                    let o = i.pixels[at + 3].to_f32() / 255.0
+                    let c = ui.Color.from_rgb((i.pixels[at].to_u32() << 16) | (i.pixels[at + 1].to_u32() << 8) | i.pixels[at + 2].to_u32(), 1.0)
+                    q = mix(q, c, o)
+                    alpha = alpha + (1.0 - alpha) * o
+                }
+            }
+            let edge = std.f32.clamp((border - deep) * sharp + 0.5, 0.0, 1.0) * p.line.a
+            if border > 0.0 && edge > 0.0 {
+                q = mix(q, p.line, edge)
+                alpha = alpha + (1.0 - alpha) * edge
+            }
+            for c in [q.r, q.g, q.b] { out.push(ui.linear_to_srgb_u8(c)) }
+            out.push(std.f32.round(alpha * cover * 255.0).to_u8())
+        }
+    }
+    Picture { w, h, rgba: out }
+}
+
+// ---------------------------------------------------------------------------
+// Its window
+// ---------------------------------------------------------------------------
+
+/// Where a panel goes on Wayland, as the `ui` package keeps it for the next window it opens. The
+/// package can ask for this itself, but not for windows that its runner opens.
+@repr(C, nopad) @derive(Copy)
+struct PanelPlace { layer: u32, anchors: u32, top: i32, right: i32, bottom: i32, left: i32, zone: i32, keyboard: u32, output: u32 }
+
+pub extern service Panels {
+    fn stage(place: [PanelPlace]) = "blood_linux_stage_layer"
+}
+
+fn place_panel(corner: str, on_top: bool) needs { Panels } {
+    let edges: u32 = (if corner.starts_with("bottom") { 2 } else { 1 }) | (if corner.ends_with("left") { 4 } else { 8 })
+    Panels.stage([PanelPlace { layer: if on_top { 2 } else { 1 }, anchors: edges, top: 24, right: 24, bottom: 24, left: 24, zone: 0, keyboard: 2, output: 0xffffffff }])
+}
+
+/// Opens the popout and stays until it is closed.
+pub fn popout_main(vars: Vars) needs { Whole, Panels, ui.WaylandHost } {
+    let settings = Settings.load(vars)
+    settings.history_s = 60
+    settings.interval_ms = std.num.max(settings.interval_ms, 1000)
+    let a = State.open_with(vars.clone(), settings, false)
+    let (skins, _errors) = load_skins(vars.skins())
+    let want = a.settings.skin
+    a.pop = Popout { skins, corner: a.settings.popout_corner.clone() }
+    a.pop.skin = a.pop.skins.find_index({ s => s.id == want }) ?? 0
+    let theme = omarchy_theme(vars)
+    if !theme.is_empty() { a.system = omarchy_palette(theme) }
+    let hub = std.sync.Shared.new_mutex(Hub { interval_ms: a.settings.interval_ms, include_self: true })
+    scope {
+        let sampler = fork { sampling(hub) }
+        loop {
+            a.pop.again = false
+            a.closing = false
+            place_panel(a.pop.corner, a.settings.popout_on_top)
+            show_popout(mut a, hub, theme.clone())
+            if !a.pop.again { break }
+        }
+        std.sync.Shared.with_mutex(hub, { mut h => { h.stop = true } })
+        std.sys.Process.exit(0)
+        std.tasks.Task.join_ok(move sampler)
+    }
+    std.sync.Shared.release_mutex(move hub)
+}
+
+fn show_popout(mut a: State, hub: std.sync.Shared<std.sync.Mutex<Hub>>, move theme: str) needs { Whole, ui.WaylandHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let share = share_dir()
+    for (face, file, fallback) in FACES {
+        let path = "$share/fonts/$file"
+        r.font(face, if is_file(path) { path } else { fallback })
+    }
+    let first = true
+    let layered = false
+    let drawn = ""
+    let theme_at = 0u64
+    loop {
+        let k = a.pop.skins[a.pop.skin].clone()
+        let base = make_palette(a.settings, a.system)
+        a.palette = skin_palette(base, k)
+        a.over = .Some(base)
+        let size = k.window_size(a.pop.folded)
+        let going = r.next(
+            mut a,
+            { s, mut shell =>
+                shell.window_with(ui.app.MAIN, APP_ID, ui.app.WindowSpec {
+                    kind: .FloatingPanel { size, origin: if s.drag is .Some(_) { s.pop.origin } else { .None }, focus: .Activating, close: .Close }
+                    theme: if s.palette.dark { .Dark } else { .Light }
+                    capacity: 4096
+                })
+                shell.on_close(.Quit)
+                shell.every("tick", std.time.millis(if s.latest.generation == 0 { 100 } else if s.tip is .Some(_) { 200 } else { 1000 }), .Wake)
+            },
+            { _id, s, mut v => popout_view(s, mut v) },
+            { mut s, move msg, mut _cmds => s.update(msg) },
+        )
+        if !going || a.closing || a.quitting { break }
+        if r.has_open_error(ui.app.MAIN) {
+            std.sys.Stdio.eprintln("The window could not be opened. $APP_NAME needs Wayland or X11 and a Vulkan driver.")
+            std.sys.Process.exit(1)
+            break
+        }
+        let _ = r.with_window(ui.app.MAIN) { mut w =>
+            if first {
+                let _ = w.set_title("TLIG Popout")
+                let _ = w.set_window_level(if a.settings.popout_on_top { .Floating } else { .Normal })
+                layered = w.uses_layer_shell()
+                if a.settings.text_size != 100 {
+                    let _ = w.set_ui_scale(a.settings.text_size.to_u64() * 10)
+                }
+            }
+            if a.drag is .None {
+                a.pop.origin = if w.panel_origin() is .Some((x, y)) { .Some(ui.app.Point { x, y }) } else { .None }
+            }
+            // The picture is drawn again when the skin, its size or the colors change.
+            let now = "${k.id} ${size.h} ${a.palette.bg.r} ${a.palette.bg.g} ${a.palette.bg.b} ${a.palette.line.r} ${a.palette.line.g} ${a.palette.line.b}"
+            if now != drawn {
+                drawn = now
+                let img: Option<image.Image> = .None
+                let read = try k.picture()
+                if move read is .Ok(i) { img = move i }
+                if k.shape is .Rectangle && img is .None { a.pop.back = .None } else {
+                    let b = skin_back(k, a.palette, img, size, 2.0)
+                    a.pop.back = .Some(w.replace_image(a.pop.back ?? ui.ImageId.none(), b.rgba, b.w, b.h))
+                }
+            }
+        }
+        if !layered { a.pop.corner = "" }
+        first = false
+        let (latest, fresh) = std.sync.Shared.with_mutex(hub, { mut h => (std.mem.take(mut h.latest), std.mem.take(mut h.fresh)) })
+        if move latest is .Some(s) { a.measured(move s, move fresh) }
+        let now_ns = std.sys.Clock.now()
+        if now_ns - theme_at > 1000000000 {
+            theme_at = now_ns
+            let t = omarchy_theme(a.vars)
+            if t != theme { theme = t; a.system = omarchy_palette(theme) }
+        }
+        a.tick(now_ns, now())
+        let asks = std.mem.take(mut a.asks)
+        for x in asks {
+            match x {
+                .PopoutSkin => save_popout(a)
+                .Launch(args) => { let _ = launch_self(args) }
+                _ => {}
+            }
+        }
+        r.invalidate(ui.app.MAIN)
+    }
+    if a.pop.again { save_popout(a) }
+}
+
+/// Saves only what the popout chose: the main window may have changed other settings meanwhile.
+fn save_popout(a: State) needs { std.sys.Fs } {
+    let s = Settings.load(a.vars)
+    s.skin = a.pop.skins[a.pop.skin].id.clone()
+    if !a.pop.corner.is_empty() { s.popout_corner = a.pop.corner.clone() }
+    let _ = try s.save(a.vars)
+}

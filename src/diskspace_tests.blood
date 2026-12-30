@@ -1,0 +1,41 @@
+namespace tlig
+
+test "a scan counts each hard link once" {
+    provide { std.sys.Host, std.Unsafe } { provide { std.os.Libc, std.tasks.PoolTasks } {
+        let d = scratch("scan")?
+        std.sys.Fs.make_dir_all(join(d, "a/b"))?
+        std.sys.Fs.make_dir_all(join(d, "c"))?
+        let big = join(d, "a/b/big")
+        std.sys.Fs.write(big, std.Vec.filled(3145728, 1u8))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(big), std.path.OsPath.from_str(join(d, "c/link")))?
+        std.sys.Fs.symlink("/", join(d, "c/root"))?
+        let state = std.sync.Shared.new_mutex(ScanState {})
+        let done = try scan(d, state)
+        std.sync.Shared.with_mutex(state) { mut x => x.cancel = true }
+        let stopped = try scan(d, state)
+        std.sync.Shared.release_mutex(move state)
+        assert stopped is .Ok(.None)
+        let .Ok(.Some(s)) = done else { assert false; return }
+        // One file and one symlink.
+        assert s.tree.files == 2
+        assert s.tree.size >= 3145728 && s.tree.size < 4194304
+        assert s.largest.len() == 1
+        assert s.tree.find(["a", "b"]) is .Some(_) && s.tree.find(["a", "x"]) is .None
+        std.sys.Fs.remove_tree(d)?
+    } }
+}
+
+test "the treemap fills its area" {
+    let v: Vec<u64> = [600, 300, 200, 100, 50, 1]
+    let r = treemap(v, Area { x: 0.0, y: 0.0, w: 300.0, h: 200.0 })
+    assert r.len() == 6
+    let sum: f32 = 0.0
+    for a in r {
+        sum += a.w * a.h
+        assert a.x >= -0.1 && a.y >= -0.1 && a.x + a.w <= 300.5 && a.y + a.h <= 200.5
+    }
+    assert (sum - 60000.0).abs() < 60.0
+    let share = r[0].w * r[0].h / 60000.0
+    assert (share - 600.0 / 1251.0).abs() < 0.01
+    assert treemap([0, 0], Area { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }).len() == 2
+}

@@ -1,0 +1,183 @@
+/// Makes QR codes (ISO 18004) for short texts, with medium error correction.
+namespace tlig
+
+pub struct Qr { size: u64, dark: Vec<bool> }
+
+/// For versions 1 to 5: bytes of data in a block, bytes of error correction in a block, blocks.
+const QR_BLOCKS: [(u64, u64, u64); 5] = [(16, 10, 1), (28, 16, 1), (44, 26, 1), (32, 18, 2), (43, 24, 2)]
+
+/// Multiplies in the field of 256 elements that QR codes use.
+fn gf_times(a: u64, b: u64) -> u64 {
+    let (x, y, out) = (a, b, 0u64)
+    while y > 0 {
+        if y & 1 == 1 { out = out ^ x }
+        x = x << 1
+        if x > 255 { x = x ^ 0x11d }
+        y = y >> 1
+    }
+    out
+}
+
+/// The error correction of a block: the remainder of a division of polynomials.
+pub fn qr_check(data: Vec<u64>, n: u64) -> Vec<u64> {
+    let by: Vec<u64> = [1]
+    let root = 1u64
+    for _i in 0..n {
+        let next: Vec<u64> = std.Vec.filled(by.len() + 1, 0)
+        for i in 0..by.len() {
+            next[i] = next[i] ^ by[i]
+            next[i + 1] = next[i + 1] ^ gf_times(by[i], root)
+        }
+        by = next
+        root = gf_times(root, 2)
+    }
+    let rest: Vec<u64> = std.Vec.filled(n, 0)
+    for d in data {
+        let k = d ^ rest[0]
+        for i in 0..n { rest[i] = (if i + 1 < n { rest[i + 1] } else { 0 }) ^ gf_times(by[i + 1], k) }
+    }
+    rest
+}
+
+/// The bits of the code in the order in which they are drawn.
+fn qr_bits(text: str, version: u64) -> Vec<bool> {
+    let (size, check, blocks) = QR_BLOCKS[version - 1]
+    let total = size * blocks
+    let bits: Vec<bool> = []
+    let put = 0u64
+    // The mode for bytes, how many there are, and the bytes.
+    for (value, n) in [(4u64, 4u64), (text.len, 8)] { for i in 0..n { bits.push((value >> (n - 1 - i)) & 1 == 1) } }
+    for i in 0..text.len { let b = text.byte(i).to_u64(); for k in 0u64..8 { bits.push((b >> (7 - k)) & 1 == 1) } }
+    for _i in 0u64..4 { if bits.len() < total * 8 { bits.push(false) } }
+    while bits.len() % 8 != 0 { bits.push(false) }
+    let bytes: Vec<u64> = []
+    while put < bits.len() {
+        let b = 0u64
+        for k in 0u64..8 { b = b * 2 + (if bits[put + k] { 1 } else { 0 }) }
+        bytes.push(b)
+        put += 8
+    }
+    let fill = 0xecu64
+    while bytes.len() < total { bytes.push(fill); fill = fill ^ 0xec ^ 0x11 }
+    let checks: Vec<Vec<u64>> = []
+    for b in 0..blocks { checks.push(qr_check(bytes[b * size..(b + 1) * size].to_vec(), check)) }
+    let order: Vec<u64> = []
+    for i in 0..size { for b in 0..blocks { order.push(bytes[b * size + i]) } }
+    for i in 0..check { for b in 0..blocks { order.push(checks[b][i]) } }
+    let out: Vec<bool> = []
+    for b in order { for k in 0u64..8 { out.push((b >> (7 - k)) & 1 == 1) } }
+    out
+}
+
+fn qr_mask(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0
+        1 => y % 2 == 0
+        2 => x % 3 == 0
+        3 => (x + y) % 3 == 0
+        4 => (x / 3 + y / 2) % 2 == 0
+        5 => x * y % 2 + x * y % 3 == 0
+        6 => (x * y % 2 + x * y % 3) % 2 == 0
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0
+    }
+}
+
+struct QrGrid { n: u64, dark: Vec<bool>, fixed: Vec<bool> }
+
+fn QrGrid.set(mut g: QrGrid, x: u64, y: u64, on: bool) { g.dark[y * g.n + x] = on; g.fixed[y * g.n + x] = true }
+
+fn QrGrid.finder(mut g: QrGrid, left: u64, top: u64) {
+    for y in 0u64..9 {
+        for x in 0u64..9 {
+            let (px, py) = (left + x, top + y)
+            if px < 1 || py < 1 || px > g.n || py > g.n { continue }
+            let ring = std.num.max(if x > 4 { x - 4 } else { 4 - x }, if y > 4 { y - 4 } else { 4 - y })
+            g.set(px - 1, py - 1, ring != 2 && ring != 4)
+        }
+    }
+}
+
+/// Which of the eight masks was used, twice.
+fn QrGrid.format(mut g: QrGrid, mask: u64) {
+    // Medium correction is 0.
+    let rest = mask << 10
+    for i in 0u64..5 { if (rest >> (14 - i)) & 1 == 1 { rest = rest ^ (0x537 << (4 - i)) } }
+    let bits = ((mask << 10) | rest) ^ 0x5412
+    let n = g.n
+    for i in 0u64..15 {
+        let on = (bits >> i) & 1 == 1
+        if i < 6 { g.set(8, i, on) } else if i < 8 { g.set(8, i + 1, on) } else if i == 8 { g.set(7, 8, on) } else { g.set(14 - i, 8, on) }
+        if i < 8 { g.set(n - 1 - i, 8, on) } else { g.set(8, n - 15 + i, on) }
+    }
+    g.set(8, n - 8, true)
+}
+
+/// How hard a code is to read: long runs, blocks, shapes like the corners, too much of one color.
+fn QrGrid.penalty(g: QrGrid) -> u64 {
+    let n = g.n
+    let sum = 0u64
+    let count = 0u64
+    for turn in 0u64..2 {
+        for i in 0..n {
+            let run = 0u64
+            let last = false
+            let history = 0u64
+            for j in 0..n {
+                let on = if turn == 0 { g.dark[i * n + j] } else { g.dark[j * n + i] }
+                if on && turn == 0 { count += 1 }
+                if j > 0 && on == last { run += 1 } else { run = 1 }
+                last = on
+                if run == 5 { sum += 3 } else if run > 5 { sum += 1 }
+                history = (history * 2 + (if on { 1 } else { 0 })) & 0x7ff
+                if j >= 10 && (history == 0x5d0 || history == 0x5d) { sum += 40 }
+            }
+        }
+    }
+    for y in 0..n - 1 { for x in 0..n - 1 { let c = g.dark[y * n + x]; if c == g.dark[y * n + x + 1] && c == g.dark[(y + 1) * n + x] && c == g.dark[(y + 1) * n + x + 1] { sum += 3 } } }
+    let part = count * 100 / (n * n)
+    sum + (if part > 50 { part - 50 } else { 50 - part }) / 5 * 10
+}
+
+/// The code for a text of up to 84 bytes.
+pub fn qr_code(text: str) -> Option<Qr> {
+    let version = 0u64
+    for i in 0u64..5 { if version == 0 && text.len + 2 <= QR_BLOCKS[i].0 * QR_BLOCKS[i].2 { version = i + 1 } }
+    if version == 0 { return .None }
+    let n = 17 + version * 4
+    let g = QrGrid { n, dark: std.Vec.filled(n * n, false), fixed: std.Vec.filled(n * n, false) }
+    for i in 0..n { g.set(6, i, i % 2 == 0); g.set(i, 6, i % 2 == 0) }
+    g.finder(0, 0)
+    g.finder(n - 7, 0)
+    g.finder(0, n - 7)
+    if version > 1 {
+        for y in 0u64..5 { for x in 0u64..5 { g.set(n - 9 + x, n - 9 + y, x == 0 || x == 4 || y == 0 || y == 4 || (x == 2 && y == 2)) } }
+    }
+    g.format(0)
+    let bits = qr_bits(text, version)
+    let at = 0u64
+    let (right, up) = (n - 1, true)
+    loop {
+        for i in 0..n {
+            let y = if up { n - 1 - i } else { i }
+            for x in [right, right - 1] {
+                if g.fixed[y * n + x] { continue }
+                g.dark[y * n + x] = at < bits.len() && bits[at]
+                at += 1
+            }
+        }
+        if right < 2 { break }
+        right -= 2
+        if right == 6 { right = 5 }
+        up = !up
+    }
+    let best: Option<QrGrid> = .None
+    let least = 0u64
+    for mask in 0u64..8 {
+        let m = g.clone()
+        for y in 0..n { for x in 0..n { if !g.fixed[y * n + x] && qr_mask(mask, x, y) { m.dark[y * n + x] = !m.dark[y * n + x] } } }
+        m.format(mask)
+        let bad = m.penalty()
+        if best is .None || bad < least { least = bad; best = .Some(m) }
+    }
+    if best is .Some(b) { .Some(Qr { size: n, dark: b.dark.clone() }) } else { .None }
+}

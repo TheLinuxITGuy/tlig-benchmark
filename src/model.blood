@@ -1,0 +1,451 @@
+/// The data every page, recording and remote view is built from.
+///
+/// Rule: a value that was not measured is never shown as zero. Anything a machine might not
+/// provide is a `Reading`, which says why it is missing.
+///
+/// The field names are the file format of recordings, shared with the releases written in Rust.
+namespace tlig
+
+@derive(Eq, Show)
+pub enum Reading<T> {
+    Ok(T),
+    /// The hardware or driver doesn't offer this.
+    Unsupported,
+    /// It exists, but this user can't read it. Holds the path or reason.
+    Denied(str),
+    /// Needs two samples; the first hasn't been compared yet.
+    Pending,
+}
+
+pub fn Reading.get<T: Copy>(r: Reading<T>) -> Option<T> {
+    if r is .Ok(v) { .Some(v) } else { .None }
+}
+
+pub fn Reading.from_opt<T>(move v: Option<T>) -> Reading<T> {
+    match move v { .Some(x) => .Ok(x), .None => .Unsupported }
+}
+
+/// What to show when there is no value.
+pub fn Reading.missing<T>(r: Reading<T>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Unsupported => "Unsupported"
+        .Denied(_) => "Access restricted"
+        .Pending => "Measuring…"
+    }
+}
+
+/// `{"Ok":1.5}`, `"Unsupported"`, `{"Denied":"why"}` or `"Pending"`.
+impl<T: std.Json> std.Json for Reading<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Ok(v) => {
+                std.json.put(mut out, mut at, "{\"Ok\":")
+                T.to_json(v, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            }
+            .Unsupported => std.json.put(mut out, mut at, "\"Unsupported\"")
+            .Denied(why) => {
+                std.json.put(mut out, mut at, "{\"Denied\":")
+                std.json.put_str(mut out, mut at, why)
+                std.json.put(mut out, mut at, "}")
+            }
+            .Pending => std.json.put(mut out, mut at, "\"Pending\"")
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Reading.from_json_at(bytes, mut at, std.json.MAX_DEPTH)?
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a reading", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        let start = at
+        if at < bytes.len && bytes[at] == '"' {
+            let word = std.json.get_str(bytes, mut at)?
+            if word == "Unsupported" { return .Unsupported }
+            if word == "Pending" { return .Pending }
+            fail std.json.Bad { at: start, expected: "a reading", found: .Str }
+        }
+        expect(bytes, mut at, '{')?
+        let word = std.json.get_str(bytes, mut at)?
+        expect(bytes, mut at, ':')?
+        let r: Reading<T> = if word == "Ok" { .Ok(T.from_json_at(bytes, mut at, depth)?) }
+            else if word == "Denied" { .Denied(std.json.get_str(bytes, mut at)?) }
+            else { fail std.json.Bad { at: start, expected: "a reading", found: .Other } }
+        expect(bytes, mut at, '}')?
+        r
+    }
+}
+
+/// Two values that are written as a list, such as `["a",1.5]`.
+@derive(Eq, Show)
+pub struct Pair<A, B> { a: A, b: B }
+
+impl<A: std.Json, B: std.Json> std.Json for Pair<A, B> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        A.to_json(x.a, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        B.to_json(x.b, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Pair.from_json_at(bytes, mut at, std.json.MAX_DEPTH)?
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a pair", found: .Missing } }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        expect(bytes, mut at, '[')?
+        let a = A.from_json_at(bytes, mut at, depth)?
+        expect(bytes, mut at, ',')?
+        let b = B.from_json_at(bytes, mut at, depth)?
+        expect(bytes, mut at, ']')?
+        Pair { a, b }
+    }
+}
+
+fn expect(bytes: [u8], mut at: u64, want: u8) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len || bytes[at] != want { fail std.json.Bad { at, expected: "punctuation", found: .Other } }
+    at += 1
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CoreKind { Standard, Performance, Efficiency }
+
+@derive(Copy, std.Json)
+pub struct Core {
+    /// 0 to 100, including kernel time.
+    usage: f32 = 0.0,
+    kernel: f32 = 0.0,
+    mhz: Option<f32> = .None,
+    kind: CoreKind = .Standard,
+    node: u32 = 0,
+}
+
+@derive(std.Json)
+pub struct Cpu {
+    usage: Option<f32> = .None,
+    kernel: Option<f32> = .None,
+    cores: Vec<Core> = [],
+    mhz: Option<f32> = .None,
+    max_mhz: Option<f32> = .None,
+    load: Option<Vec<f32>> = .None,
+    processes: u32 = 0,
+    threads: u32 = 0,
+    ctx_per_s: Option<f32> = .None,
+    uptime: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct Memory {
+    total: u64 = 0,
+    used: u64 = 0,
+    available: u64 = 0,
+    free: u64 = 0,
+    cached: u64 = 0,
+    buffers: u64 = 0,
+    dirty: u64 = 0,
+    slab: u64 = 0,
+    anon: u64 = 0,
+    shared: u64 = 0,
+    committed: u64 = 0,
+    commit_limit: u64 = 0,
+    swap_total: u64 = 0,
+    swap_used: u64 = 0,
+    /// zram and zswap: bytes before compression, and after.
+    compressed: Option<Pair<u64, u64>> = .None,
+    page_in_bps: Option<f32> = .None,
+    page_out_bps: Option<f32> = .None,
+}
+
+pub fn Memory.pct(m: Memory) -> Option<f32> {
+    if m.total > 0 { .Some((m.used.to_f64() / m.total.to_f64() * 100.0).to_f32()) } else { .None }
+}
+
+/// Pressure stall information: the share of the last 10 s in which work waited.
+@derive(Copy, std.Json)
+pub struct Pressure { cpu: f32 = 0.0, memory: f32 = 0.0, io: f32 = 0.0 }
+
+@derive(std.Json)
+pub struct Disk {
+    name: str = "",
+    read_bps: Option<f32> = .None,
+    write_bps: Option<f32> = .None,
+    busy: Option<f32> = .None,
+    response_ms: Option<f32> = .None,
+    read_total: u64 = 0,
+    write_total: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Net {
+    name: str = "",
+    /// Real hardware. Bridges, VPNs and containers are left out of the combined total so that
+    /// the same traffic isn't counted twice.
+    physical: bool = false,
+    rx_bps: Option<f32> = .None,
+    tx_bps: Option<f32> = .None,
+    rx_total: u64 = 0,
+    tx_total: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Gpu {
+    name: str = "",
+    driver: str = "",
+    busy: Reading<f32> = .Unsupported,
+    vram_used: Option<u64> = .None,
+    vram_total: Option<u64> = .None,
+    shared_used: Option<u64> = .None,
+    shared_total: Option<u64> = .None,
+    mhz: Option<f32> = .None,
+    mem_mhz: Option<f32> = .None,
+    watts: Option<f32> = .None,
+    temp: Option<f32> = .None,
+    fan_rpm: Option<f32> = .None,
+}
+
+@derive(std.Json)
+pub struct Npu { name: str = "", busy: Reading<f32> = .Unsupported }
+
+@derive(std.Json)
+pub struct Temp {
+    chip: str = "",
+    label: str = "",
+    celsius: f32 = 0.0,
+    critical: Option<f32> = .None,
+    cpu: bool = false,
+}
+
+@derive(std.Json)
+pub struct Fan { label: str = "", rpm: f32 = 0.0 }
+
+@derive(std.Json)
+pub struct Battery {
+    name: str = "",
+    percent: f32 = 0.0,
+    status: str = "",
+    watts: Option<f32> = .None,
+    /// Full charge now compared with when it was new.
+    health: Option<f32> = .None,
+    cycles: Option<u32> = .None,
+    full_wh: Option<f32> = .None,
+}
+
+@derive(std.Json)
+pub struct Power {
+    watts: Reading<f32> = .Unsupported,
+    /// What `watts` covers, such as "CPU package" or "Whole system (battery)".
+    source: str = "",
+    domains: Vec<Pair<str, f32>> = [],
+    on_ac: Option<bool> = .None,
+    batteries: Vec<Battery> = [],
+    profile: Option<str> = .None,
+    governor: Option<str> = .None,
+    driver: Option<str> = .None,
+    preference: Option<str> = .None,
+    boost: Option<bool> = .None,
+}
+
+/// Facts about a process that never change while it runs.
+@derive(Eq, Show, std.Json)
+pub struct ProcFacts {
+    name: str = "",
+    cmdline: str = "",
+    exe: str = "",
+    user: str = "",
+    uid: u32 = 0,
+    /// A kernel thread, not a program.
+    kernel: bool = false,
+    /// The desktop app this process belongs to, if any.
+    app: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Proc {
+    pid: i32 = 0,
+    ppid: i32 = 0,
+    /// Start time. PID and start identify a process even after its PID is used again.
+    start: u64 = 0,
+    facts: ProcFacts = ProcFacts {},
+    state: str = "\0",
+    /// Percent of the whole machine.
+    cpu: f32 = 0.0,
+    mem: u64 = 0,
+    threads: u32 = 0,
+    nice: i32 = 0,
+    cpu_time: f64 = 0.0,
+    faults: u64 = 0,
+    read_bps: Reading<f32> = .Unsupported,
+    write_bps: Reading<f32> = .Unsupported,
+    /// TCP only: Linux doesn't count UDP per process.
+    net_bps: Reading<f32> = .Unsupported,
+    gpu: Reading<f32> = .Unsupported,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ProcId { pid: i32, start: u64 }
+
+pub fn Proc.id(p: Proc) -> ProcId { ProcId { pid: p.pid, start: p.start } }
+
+pub fn Proc.disk_bps(p: Proc) -> Option<f32> { both(p.read_bps.get(), p.write_bps.get()) }
+
+pub fn Proc.state_name(p: Proc) -> str {
+    match p.state {
+        "R" => "running"
+        "S" => "sleeping"
+        "I" => "sleeping"
+        "D" => "waiting (disk)"
+        "Z" => "zombie"
+        "T" => "suspended"
+        "t" => "suspended"
+        _ => "unknown"
+    }
+}
+
+/// Relative energy demand, an estimate from CPU, GPU and disk use.
+pub fn Proc.energy_score(p: Proc) -> f32 {
+    p.cpu + (p.gpu.get() ?? 0.0) * 0.8 + (p.disk_bps() ?? 0.0) / 100000000.0 + (p.net_bps.get() ?? 0.0) / 100000000.0
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    /// Seconds since 1970.
+    t: f64 = 0.0,
+    generation: u64 = 0,
+    cpu: Cpu = Cpu {},
+    mem: Memory = Memory {},
+    pressure: Option<Pressure> = .None,
+    disks: Vec<Disk> = [],
+    nets: Vec<Net> = [],
+    gpus: Vec<Gpu> = [],
+    npus: Vec<Npu> = [],
+    temps: Vec<Temp> = [],
+    fans: Vec<Fan> = [],
+    power: Power = Power {},
+    procs: Vec<Proc> = [],
+}
+
+/// Both values together, or nothing if one is missing.
+pub fn both(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    if a is .Some(x) { if b is .Some(y) { return .Some(x + y) } }
+    .None
+}
+
+/// The values that are there together, or nothing if there are none.
+fn plus(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(x + y)
+}
+
+pub fn larger(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(if y > x { y } else { x })
+}
+
+pub fn Snapshot.cpu_temp(s: Snapshot) -> Option<f32> {
+    let best: Option<f32> = .None
+    for t in s.temps { if t.cpu { best = larger(best, .Some(t.celsius)) } }
+    best
+}
+
+/// The CPU sensor if there is one, otherwise the hottest sensor.
+pub fn Snapshot.hotspot(s: Snapshot) -> Option<f32> {
+    if s.cpu_temp() is .Some(t) { return .Some(t) }
+    let best: Option<f32> = .None
+    for t in s.temps { best = larger(best, .Some(t.celsius)) }
+    best
+}
+
+pub fn Snapshot.disk_read(s: Snapshot) -> Option<f32> {
+    let all: Option<f32> = .None
+    for d in s.disks { all = plus(all, d.read_bps) }
+    all
+}
+
+pub fn Snapshot.disk_write(s: Snapshot) -> Option<f32> {
+    let all: Option<f32> = .None
+    for d in s.disks { all = plus(all, d.write_bps) }
+    all
+}
+
+pub fn Snapshot.disk_bps(s: Snapshot) -> Option<f32> { both(s.disk_read(), s.disk_write()) }
+
+/// The busiest disk, because one saturated disk is what slows you down.
+pub fn Snapshot.disk_busy(s: Snapshot) -> Option<f32> {
+    let best: Option<f32> = .None
+    for d in s.disks { best = larger(best, d.busy) }
+    best
+}
+
+pub fn Snapshot.net_rx(s: Snapshot) -> Option<f32> {
+    let all: Option<f32> = .None
+    for n in s.nets { if n.physical { all = plus(all, n.rx_bps) } }
+    all
+}
+
+pub fn Snapshot.net_tx(s: Snapshot) -> Option<f32> {
+    let all: Option<f32> = .None
+    for n in s.nets { if n.physical { all = plus(all, n.tx_bps) } }
+    all
+}
+
+pub fn Snapshot.net_bps(s: Snapshot) -> Option<f32> { both(s.net_rx(), s.net_tx()) }
+
+pub fn Snapshot.gpu_busy(s: Snapshot) -> Option<f32> {
+    let best: Option<f32> = .None
+    for g in s.gpus { best = larger(best, g.busy.get()) }
+    best
+}
+
+pub fn Snapshot.watts(s: Snapshot) -> Option<f32> { s.power.watts.get() }
+
+pub fn Snapshot.thermal_state(s: Snapshot) -> str {
+    let .Some(t) = s.hotspot() else { return "Unknown" }
+    let critical: f32 = 100.0
+    for x in s.temps {
+        if x.cpu { if x.critical is .Some(c) { critical = c; break } }
+    }
+    if t >= critical - 5.0 { "Critical" } else if t >= critical - 15.0 { "Elevated" } else { "Nominal" }
+}
+
+fn descending(a: f32, b: f32) -> std.Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+/// Where the `n` busiest processes are in `procs`.
+pub fn Snapshot.top_by_cpu(s: Snapshot, n: u64) -> Vec<u64> {
+    let at = std.Vec.from_fn(s.procs.len()) { i => i }
+    at.sort_by { a, b =>
+        let first = descending(s.procs[a].cpu, s.procs[b].cpu)
+        if first is .Equal { s.procs[b].mem.cmp(s.procs[a].mem) } else { first }
+    }
+    at.truncate(n)
+    at
+}
+
+/// A copy that keeps only the busiest processes, for history and recordings.
+pub fn Snapshot.slim(s: Snapshot, keep: u64) -> Snapshot {
+    let kept = s.top_by_cpu(keep)
+    let by_mem = std.Vec.from_fn(s.procs.len()) { i => i }
+    by_mem.sort_by { a, b => s.procs[b].mem.cmp(s.procs[a].mem) }
+    by_mem.truncate(keep / 2)
+    for i in by_mem { if !kept.contains(i) { kept.push(i) } }
+    Snapshot {
+        t: s.t,
+        generation: s.generation,
+        cpu: s.cpu.clone(),
+        mem: s.mem.clone(),
+        pressure: s.pressure,
+        disks: s.disks.clone(),
+        nets: s.nets.clone(),
+        gpus: s.gpus.clone(),
+        npus: s.npus.clone(),
+        temps: s.temps.clone(),
+        fans: s.fans.clone(),
+        power: s.power.clone(),
+        procs: kept.map { i => s.procs[i].clone() },
+    }
+}

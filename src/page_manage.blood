@@ -1,0 +1,518 @@
+/// The pages System info, Startup apps, Users, Services, Connections, Installed apps and Drivers.
+namespace tlig
+
+/// Shows that a list is being read or why it can't be.
+fn not_ready<T>(mut v: ui.View<Msg>, a: State, l: Loaded<T>) {
+    if l.value is .Some(.Err(e)) { notice(mut v, a, "error", a.palette.bad, e.message) } else { waiting(mut v, a, "loading", a.t("Loading…")) }
+}
+
+fn by_text(x: str, y: str) -> std.Ordering { std.text.cmp(x.lower(), y.lower()) }
+fn by_flag(x: bool, y: bool) -> std.Ordering { (if x { 1u64 } else { 0 }).cmp(if y { 1 } else { 0 }) }
+
+// ---------------------------------------------------------------------------
+
+fn system_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let .Some(f) = a.facts_now() else { not_ready(mut v, a, a.facts); return }
+    let all = ""
+    for s in f.sections {
+        all = "$all${s.title}\n"
+        for (k, x) in s.rows { all = "$all  $k: $x\n" }
+        all = "$all\n"
+    }
+    beside(mut v, "top") { mut v => button_with(mut v, a, I_COPY, "Copy everything", .Copy(all.clone())) }
+    let n = if r.w > 820.0 { 2u64 } else { 1 }
+    let cw = (r.w - 10.0 * (n - 1).to_f32()) / n.to_f32()
+    // Fill whichever column is shorter.
+    let (left, right): (Vec<u64>, Vec<u64>) = ([], [])
+    let (lines, others) = (0u64, 0u64)
+    for i in 0..f.sections.len() {
+        if n == 1 || lines <= others { left.push(i); lines += f.sections[i].rows.len() + 3 } else { right.push(i); others += f.sections[i].rows.len() + 3 }
+    }
+    scrolling(mut v, "scroll", 8.0) { mut v =>
+        v.row("columns", ui.Box { gap: 10.0 }) { mut v =>
+            for (key, list) in [("left", left.clone()), ("right", right.clone())] {
+                if list.is_empty() { continue }
+                v.col(key, ui.Box { w: px(cw), gap: 8.0 }) { mut v =>
+                    for i in list {
+                        card(mut v, a, f.sections[i].title, cw) { mut v =>
+                            title(mut v, a, "title", a.t(f.sections[i].title), 17.0)
+                            facts(mut v, a, "facts", cw - 26.0, f.sections[i].rows)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn State.startup_list(a: State) -> Vec<StartupApp> {
+    if a.startup.value is .Some(.Ok(v)) { v.clone() } else { [] }
+}
+
+fn State.toggle_startup(mut a: State, id: str) {
+    for x in a.startup_list() { if x.id == id { a.update(turn(x)) } }
+}
+
+fn turn(x: StartupApp) -> Msg { .SetStartup { path: x.path.clone(), id: x.id.clone(), name: x.name.clone(), on: !x.enabled } }
+
+fn State.startup_menu(a: State, id: str) -> Vec<MenuItem> {
+    let v: Vec<MenuItem> = []
+    for x in a.startup_list() { if x.id == id { v.push(item(a.t(if x.enabled { "Turn off" } else { "Turn on" }), turn(x))) } }
+    v
+}
+
+fn startup_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    words(mut v, "about", "Apps that open when you log in. Turning one off only affects your account.", 14.0, p.dim)
+    if !(a.startup.value is .Some(.Ok(_))) { not_ready(mut v, a, a.startup); return }
+    let list = a.startup_list()
+    let (by, up) = sort_of(a.settings, "startup", ("Name", true))
+    list.sort_by { x, y =>
+        let o = match by {
+            "Status" => by_flag(x.enabled, y.enabled)
+            "Installed for" => by_flag(x.system, y.system)
+            "Command" => std.text.cmp(x.exec, y.exec)
+            _ => by_text(x.name, y.name)
+        }
+        turned(o, up).then(std.text.cmp(x.id, y.id))
+    }
+    let chosen = a.list("startup").chosen
+    let at = list.find_index({ x => x.id == chosen })
+    beside(mut v, "buttons") { mut v =>
+        let on: Option<bool> = if at is .Some(i) { .Some(list[i].enabled) } else { .None }
+        let msg: Msg = if at is .Some(i) { turn(list[i]) } else { .Wake }
+        button_if(mut v, a, "Turn off", on == .Some(true), msg)
+        button_if(mut v, a, "Turn on", on == .Some(false), msg)
+    }
+    let ids: Vec<str> = []
+    for x in list { ids.push(x.id.clone()) }
+    table(mut v, a, "startup", r.w, r.h - 60.0, [Col { id: "Name", width: 250.0 }, Col { id: "Status", width: 150.0 }, Col { id: "Installed for", width: 110.0 }, Col { id: "Command", width: 420.0 }], ("Name", true), ids, at, true) { i, c =>
+        let x = list[i]
+        match c {
+            "Name" => .App(a.icons.image([cut_end(x.id.clone(), ".desktop"), x.icon.clone()]), x.name.clone())
+            "Status" => if !x.enabled { .Dim(a.t("Off")) } else if x.other_desktop { .Dim("Not on this desktop") } else { .Tone(a.t("On"), p.good) }
+            "Installed for" => .Dim(if x.system { "Everyone" } else { "You" })
+            _ => .Dim(x.exec.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+struct Account { uid: u32, name: str, cpu: f32, mem: u64, n: u64 }
+
+fn users_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let accounts: Vec<Account> = []
+    for q in a.shown().procs {
+        let i = accounts.find_index({ x => x.uid == q.facts.uid && x.name == q.facts.user }) ?? accounts.len()
+        if i == accounts.len() { accounts.push(Account { uid: q.facts.uid, name: q.facts.user.clone(), cpu: 0.0, mem: 0, n: 0 }) }
+        accounts[i].cpu += q.cpu
+        accounts[i].mem += q.mem
+        accounts[i].n += 1
+    }
+    accounts.sort_by { x, y => order_of(y.cpu, x.cpu).then(y.mem.cmp(x.mem)) }
+    scrolling(mut v, "scroll", 8.0) { mut v =>
+        title(mut v, a, "signed-in", a.t("Signed in"), 18.0)
+        if a.sessions.value is .Some(.Ok(list)) {
+            if list.is_empty() { words(mut v, "nobody", "Nobody is signed in.", 14.0, p.dim) }
+            for i in 0..list.len() {
+                let x = list[i]
+                card(mut v, a, "session-$i", r.w) { mut v =>
+                    v.row("row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        icon(mut v, "icon", I_USER_CIRCLE, 26.0, p.accent)
+                        v.col("text", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                            v.row("name", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                title(mut v, a, "user", x.user, 16.0)
+                                if x.current { badge(mut v, "current", a.t("This session"), p.good) }
+                            }
+                            let from = if x.remote.is_empty() { "" } else { "   from ${x.remote}" }
+                            words(mut v, "about", "${x.kind}   ${x.seat} ${x.tty}$from   since ${x.since}", 13.5, p.dim)
+                        }
+                        v.space()
+                        if !x.id.is_empty() {
+                            button(mut v, a, "Lock", .Start(.Do { deed: .Lock(x.id.clone()), done: "Locked" }))
+                            button(mut v, a, "Sign out", .Ask(Question {
+                                title: "Sign out ${x.user}?"
+                                body: "Every app ${x.user} has open in this session will close${if x.current { ", including this one" } else { "" }}. Unsaved work will be lost."
+                                button: "Sign out"
+                                does: [.Start(.Do { deed: .SignOut(x.id.clone()), done: "Signed out" })]
+                            }))
+                        }
+                    }
+                }
+            }
+        } else { not_ready(mut v, a, a.sessions) }
+        gap(mut v, "gap", 4.0)
+        title(mut v, a, "using", a.t("What each account is using"), 18.0)
+        for i in 0..accounts.len() {
+            let x = accounts[i]
+            v.row_at("account", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                one_line(mut v, "name", x.name, 150.0, 14.5, p.text, BODY)
+                tip(mut v, a, "UID ${x.uid}")
+                meter(mut v, a, x.name, .Some(x.cpu), pct_text(x.cpu), p.cpu, std.f32.max(std.f32.min(180.0, r.w - 440.0), 60.0), 12.0, false)
+                num(mut v, "cpu", padded(pct_text(x.cpu), 6, false), 13.0, p.cpu)
+                num(mut v, "memory", padded(bytes_text(x.mem), 9, false), 13.0, p.mem)
+                words(mut v, "count", "${x.n} ${a.t(if x.n == 1 { "process" } else { "processes" })}", 13.5, p.dim)
+            }
+        }
+        wrapped(mut v, "note", "Memory that processes share is counted for each of them, so these add up to more than the total in use.", 13.0, p.dim)
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn Service.running(s: Service) -> bool { s.state == "active" || s.state == "started" || s.state == "run" }
+
+const VERBS: [(str, str); 5] = [("start", "Start"), ("stop", "Stop"), ("restart", "Restart"), ("enable", "Enable"), ("disable", "Disable")]
+
+fn service_deed(s: Service, verb: str, name: str) -> Msg {
+    let run = Msg.ServiceDo { service: s.clone(), verb: verb.clone() }
+    let what = match verb {
+        "stop" => "Things that depend on it may stop working until it starts again."
+        "restart" => "It will be unavailable for a moment."
+        "disable" => "It won't start by itself next time. It keeps running until then."
+        _ => ""
+    }
+    if what.is_empty() { return run }
+    .Ask(Question { title: "$name ${s.name}?", body: what, button: name.clone(), does: [run] })
+}
+
+fn State.service_menu(a: State, id: str) -> Vec<MenuItem> {
+    let v: Vec<MenuItem> = []
+    if a.services.value is .Some(.Ok(all)) {
+        for s in all { if s.row() == id { for (verb, name) in VERBS { v.push(item(a.t(name), service_deed(s, verb, name))) } } }
+    }
+    v
+}
+
+fn services_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let all: Vec<Service> = if a.services.value is .Some(.Ok(x)) { x.clone() } else { not_ready(mut v, a, a.services); return }
+    let failed = all.filter { s => s.state == "failed" }.len()
+    let view = a.view("services", "Running")
+    beside(mut v, "views") { mut v =>
+        for n in ["Running", "Failed", "All"] { choice(mut v, a, n, if n == "Failed" && failed > 0 { "${a.t(n)} ($failed)" } else { a.t(n) }, n == view, .View { list: "services", view: n.clone() }) }
+        gap(mut v, "gap", 4.0)
+        search(mut v, a, "services", "Name or description")
+    }
+    let l = a.list("services")
+    let list = all.filter { s => matches(l.filter, [s.name.clone(), s.description.clone()]) && (match view { "Running" => s.running() && s.detail != "exited", "Failed" => s.state == "failed", _ => true }) }
+    let (by, up) = sort_of(a.settings, "services", ("Name", true))
+    list.sort_by { x, y =>
+        let o = match by {
+            "Status" => std.text.cmp(x.state, y.state).then(std.text.cmp(x.detail, y.detail))
+            "Starts" => std.text.cmp(x.startup, y.startup)
+            "Runs for" => by_flag(x.user, y.user)
+            "Description" => std.text.cmp(x.description, y.description)
+            _ => by_text(x.name, y.name)
+        }
+        turned(o, up).then(std.text.cmp(x.name, y.name))
+    }
+    let ids: Vec<str> = []
+    for s in list { ids.push(s.row()) }
+    let at = ids.find_index({ x => x == l.chosen })
+    let all_h = r.h - 34.0
+    let low = if at is .Some(_) { drawer_height(a, "service", 200.0, all_h) } else { 0.0 }
+    table(mut v, a, "services", r.w, all_h - low, [Col { id: "Name", width: 290.0 }, Col { id: "Status", width: 140.0 }, Col { id: "Starts", width: 100.0 }, Col { id: "Runs for", width: 90.0 }, Col { id: "Description", width: 400.0 }], ("Name", true), ids, at, true) { i, c =>
+        let s = list[i]
+        match c {
+            "Name" => .Text(cut_end(s.name, ".service"))
+            "Status" => {
+                let shown = if s.detail.is_empty() { s.state.clone() } else { "${s.state} (${s.detail})" }
+                if s.running() { .Tone(shown, p.good) } else if s.state == "failed" { .Tone(shown, p.bad) } else { .Dim(shown) }
+            }
+            "Starts" => .Dim(s.startup.clone())
+            "Runs for" => .Dim(if s.user { "You" } else { "System" })
+            _ => .Dim(s.description.clone())
+        }
+    }
+    let .Some(i) = at else { return }
+    let s = list[i].clone()
+    drawer(mut v, a, "service", r.w, low) { mut v =>
+        beside_or_below(mut v, "head", r.w < 700.0, { mut v =>
+            title(mut v, a, "name", s.name, 17.0)
+        }, { mut v =>
+            v.space()
+            for (verb, name) in VERBS {
+                let ok = match verb {
+                    "start" => !s.running()
+                    "stop" | "restart" => s.running()
+                    "enable" => s.startup == "disabled"
+                    _ => s.startup == "enabled"
+                }
+                button_if(mut v, a, name, ok, service_deed(s, verb, name))
+            }
+        })
+        if a.detail is .Some((of, said)) {
+            if of == s.row() {
+                match said {
+                    .Ok(log) => log_lines(mut v, a, log, r.w - 12.0)
+                    .Err(e) => wrapped(mut v, "error", e.message, 14.0, p.dim)
+                }
+                return
+            }
+        }
+        spinner(mut v, a, "reading")
+    }
+}
+
+/// A log, newest first, so that what just happened is in sight.
+fn log_lines(mut v: ui.View<Msg>, a: State, log: str, w: f32) {
+    if log.trim().is_empty() { words(mut v, "empty", "No log entries.", 13.0, a.palette.dim); return }
+    v.col("log", ui.Box { w: px(w), gap: 2.0 }) { mut v =>
+        let lines: Vec<str> = []
+        for l in log.lines() { if !l.trim().is_empty() { lines.push("$l") } }
+        lines.reverse()
+        for i in 0..lines.len() {
+            v.col_ix(i, ui.Box { w: px(w) }) { mut v =>
+                let style = ink(mut v, 12.0, a.palette.text, MONO)
+                v.text("line", lines[i], style)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn host_text(ip: str, port: u64) -> str { if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" } }
+
+fn Connection.row(c: Connection) -> str { "${c.proto}|${c.local}|${c.local_port}|${c.remote}|${c.remote_port}|${c.pid ?? 0}" }
+
+fn State.connection_menu(a: State, id: str) -> Vec<MenuItem> {
+    let v: Vec<MenuItem> = []
+    if a.connections.value is .Some(.Ok(all)) {
+        for c in all {
+            if c.row() != id { continue }
+            if c.pid is .Some(pid) { for q in a.latest.procs { if q.pid == pid { v.push(item(a.t("Go to process"), .Select(q.id()))) } } }
+            v.push(item(a.t("Copy address"), .Copy(if c.remote_port == 0 { c.local.clone() } else { c.remote.clone() })))
+            break
+        }
+    }
+    v
+}
+
+fn connections_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let all: Vec<Connection> = if a.connections.value is .Some(.Ok(x)) { x.clone() } else { not_ready(mut v, a, a.connections); return }
+    let view = a.view("connections", "Open ports")
+    let open: Set<str> = Set.new()
+    for c in all { if c.exposure == .Network { let _ = open.insert("${c.local_port} ${c.proto[0..3]}") } }
+    beside(mut v, "views") { mut v =>
+        views(mut v, a, "connections", ["Open ports", "Connected", "All"], view)
+        gap(mut v, "gap", 4.0)
+        search(mut v, a, "connections", "Program, address or port")
+    }
+    let h = r.h - 34.0
+    if view == "Open ports" {
+        let n = open.len()
+        let note = if n > 0 { "${if n == 1 { "1 port accepts connections" } else { "$n ports accept connections" }} from other computers. Your firewall or router may still block them: this page shows what programs offer, not what gets through." } else { "No program accepts connections from every network." }
+        notice(mut v, a, "note", if n > 0 { p.warn } else { p.good }, note)
+        let lines = std.f32.ceil(v.measure_text(note, font(14.0, BODY)) / (r.w - 60.0))
+        h -= 28.0 + lines * 19.0
+    }
+    let filter = a.list("connections").filter
+    let list = all.filter { c =>
+        let fits = match view { "Open ports" => c.exposure != .None, "Connected" => c.exposure == .None && c.remote_port != 0, _ => true }
+        fits && matches(filter, [c.process.clone(), c.local.clone(), c.remote.clone(), "${c.local_port}", "${c.remote_port}", port_name(c.local_port), port_name(c.remote_port)])
+    }
+    let (by, up) = sort_of(a.settings, "connections", ("Reachable from", true))
+    list.sort_by { x, y =>
+        let o = match by {
+            "Program" => by_text(x.process, y.process)
+            "Protocol" => std.text.cmp(x.proto, y.proto)
+            "Local address" => std.text.cmp(x.local, y.local)
+            "Port" => x.local_port.cmp(y.local_port)
+            "Remote address" => std.text.cmp(x.remote, y.remote).then(x.remote_port.cmp(y.remote_port))
+            "Status" => std.text.cmp(x.state, y.state)
+            _ => x.exposure.rank().cmp(y.exposure.rank()).then(x.local_port.cmp(y.local_port))
+        }
+        turned(o, up).then(std.text.cmp(x.row(), y.row()))
+    }
+    let users: Map<u64, str> = Map.new()
+    for q in a.latest.procs { let _ = users.put(q.facts.uid.to_u64(), q.facts.user.clone()) }
+    let ids: Vec<str> = []
+    for c in list { ids.push(c.row()) }
+    let l = a.list("connections")
+    table(mut v, a, "connections", r.w, h, [Col { id: "Program", width: 200.0 }, Col { id: "Port", width: 70.0, right: true }, Col { id: "Service", width: 130.0 }, Col { id: "Reachable from", width: 150.0 }, Col { id: "Protocol", width: 80.0 }, Col { id: "Local address", width: 190.0 }, Col { id: "Remote address", width: 230.0 }, Col { id: "Status", width: 120.0 }], ("Reachable from", true), ids, ids.find_index({ x => x == l.chosen }), true) { i, col =>
+        let c = list[i]
+        match col {
+            "Program" => if c.process.is_empty() { .Dim("Another user (${users.get_cloned(c.uid) ?? "${c.uid}"})") } else { .App(a.icons.image([c.process.clone()]), c.process.clone()) }
+            "Port" => .Num("${c.local_port}")
+            "Service" => .Dim(if port_name(c.local_port).is_empty() { port_name(c.remote_port) } else { port_name(c.local_port) })
+            "Reachable from" => match c.exposure {
+                .Network => .Tone("Any network", p.warn)
+                .Lan => .Tone("Local network", p.text)
+                .Local => .Tone("This computer only", p.good)
+                .Temporary => .Dim("Temporary (UDP)")
+                .None => .Dim("—")
+            }
+            "Protocol" => .Dim(c.proto.clone())
+            "Local address" => .Text(c.local.clone())
+            "Remote address" => if c.remote_port == 0 { .Dim("—") } else { .Text(host_text(c.remote, c.remote_port)) }
+            _ => .Dim(c.state.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn uninstall_deed(x: App) -> Msg {
+    if !x.required_by.is_empty() { return .Complain("${x.name} can't be removed: ${x.required_by[0]} still needs it.") }
+    .Ask(Question {
+        title: "Uninstall ${x.name}?"
+        body: "This runs:\n${std.text.join(uninstall_command(x.source, x.id), " ")}\n\nYour files and settings for it stay. If other software needs it, nothing is removed."
+        button: "Uninstall"
+        does: [.Start(.Do { deed: .Uninstall { source: x.source, id: x.id.clone() }, done: "Uninstalled ${x.name}" })]
+    })
+}
+
+fn State.app_menu(a: State, id: str) -> Vec<MenuItem> {
+    if a.apps.value is .Some(.Ok(all)) { for x in all { if x.id == id { return [item(a.t("Uninstall…"), uninstall_deed(x))] } } }
+    []
+}
+
+fn apps_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let all: Vec<App> = if a.apps.value is .Some(.Ok(x)) { x.clone() } else { not_ready(mut v, a, a.apps); return }
+    let view = a.view("apps", "Apps")
+    beside(mut v, "views") { mut v =>
+        views(mut v, a, "apps", ["Apps", "All packages"], view)
+        gap(mut v, "gap", 4.0)
+        search(mut v, a, "apps", "Name or description")
+        icon_button(mut v, a, I_ARROWS_CLOCKWISE, "Refresh", .RefreshApps)
+    }
+    let l = a.list("apps")
+    let list = all.filter { x => (view != "Apps" || x.desktop) && matches(l.filter, [x.name.clone(), x.description.clone()]) }
+    let (by, up) = sort_of(a.settings, "apps", ("Size", false))
+    list.sort_by { x, y =>
+        let o = match by {
+            "Size" => (x.size ?? 0).cmp(y.size ?? 0)
+            "Version" => std.text.cmp(x.version, y.version)
+            "Source" => std.text.cmp(x.source.name(), y.source.name())
+            "Description" => std.text.cmp(x.description, y.description)
+            _ => by_text(x.name, y.name)
+        }
+        turned(o, up).then(std.text.cmp(x.id, y.id))
+    }
+    let at = list.find_index({ x => x.id == l.chosen })
+    let (sum, top) = (0u64, 1u64)
+    for x in list { sum += x.size ?? 0; top = std.num.max(top, x.size ?? 0) }
+    beside(mut v, "buttons") { mut v =>
+        press(mut v, a, "uninstall", Btn { icon: I_TRASH, label: a.t("Uninstall…"), enabled: at is .Some(_) && a.working == 0 }, if at is .Some(i) { uninstall_deed(list[i]) } else { .Wake })
+        words(mut v, "sum", "${list.len()} ${a.t("items")}, ${bytes_text(sum)}", 13.5, p.dim)
+        if at is .Some(i) {
+            let need = list[i].required_by.clone()
+            if !need.is_empty() { words(mut v, "needed", "${need.len()} needs it: ${std.text.join(need[0..std.num.min(need.len(), 4)].to_vec(), ", ")}", 13.5, p.warn) }
+        }
+    }
+    let ids: Vec<str> = []
+    for x in list { ids.push(x.id.clone()) }
+    table(mut v, a, "apps", r.w, r.h - 68.0, [Col { id: "Name", width: 240.0 }, Col { id: "Size", width: 110.0, right: true }, Col { id: "Version", width: 150.0 }, Col { id: "Source", width: 100.0 }, Col { id: "Description", width: 420.0 }], ("Size", false), ids, at, true) { i, c =>
+        let x = list[i]
+        match c {
+            "Name" => .App(a.icons.image([x.id.clone(), x.name.clone(), cut_end(x.id.clone(), "-bin")]), x.name.clone())
+            "Size" => if x.size is .Some(s) { .Bar(bytes_text(s), s.to_f32() / top.to_f32(), p.disk) } else { .Dim("—") }
+            "Version" => .Dim(x.version.clone())
+            "Source" => .Dim(x.source.name())
+            _ => .Dim(x.description.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+const NO_DRIVER_NEEDED: [str; 6] = ["Bridge", "Memory", "System", "Encryption", "Signal processing", "Other"]
+
+fn drivers_page(mut v: ui.View<Msg>, a: State, r: Room) {
+    let p = a.palette
+    let all: Drivers = if a.drivers.value is .Some(.Ok(x)) { x.clone() } else { not_ready(mut v, a, a.drivers); return }
+    let view = a.view("drivers", "Devices")
+    beside(mut v, "views") { mut v =>
+        views(mut v, a, "drivers", ["Devices", "Kernel modules"], view)
+        gap(mut v, "gap", 4.0)
+        search(mut v, a, "drivers", "Filter")
+    }
+    let filter = a.list("drivers").filter
+    let room = r.h - 34.0
+    let ids: Vec<str> = []
+    if view == "Devices" {
+        let list = all.devices.filter { x => matches(filter, [x.name.clone(), x.vendor.clone(), x.driver.clone(), x.class.clone()]) }
+        let (by, up) = sort_of(a.settings, "devices", ("Type", true))
+        list.sort_by { x, y =>
+            let o = match by {
+                "Driver" => std.text.cmp(x.driver, y.driver)
+                "Maker" => std.text.cmp(x.vendor, y.vendor)
+                "Device" => std.text.cmp(x.name, y.name)
+                "Address" => std.text.cmp(x.address, y.address)
+                _ => std.text.cmp(x.class, y.class).then(std.text.cmp(x.name, y.name))
+            }
+            turned(o, up).then(std.text.cmp(x.address, y.address))
+        }
+        for x in list { ids.push("${x.address} ${x.name}") }
+        table(mut v, a, "devices", r.w, room, [Col { id: "Device", width: 380.0 }, Col { id: "Driver", width: 150.0 }, Col { id: "Type", width: 140.0 }, Col { id: "Maker", width: 260.0 }, Col { id: "Address", width: 120.0 }], ("Type", true), ids, .None, false) { i, c =>
+            let x = list[i]
+            match c {
+                "Device" => .Text(x.name.clone())
+                // Bridges and memory controllers work without one.
+                "Driver" => if !x.driver.is_empty() { .Tone(x.driver.clone(), p.good) } else if NO_DRIVER_NEEDED.any({ n => n == x.class }) { .Dim("Not needed") } else { .Tone("No driver", p.warn) }
+                "Type" => .Dim(x.class.clone())
+                "Maker" => .Dim(x.vendor.clone())
+                _ => .Dim(x.address.clone())
+            }
+        }
+        return
+    }
+    let list = all.modules.filter { x => matches(filter, [x.name.clone(), x.used_by.clone()]) }
+    let (by, up) = sort_of(a.settings, "modules", ("Name", true))
+    list.sort_by { x, y =>
+        let o = match by {
+            "Size" => x.size.cmp(y.size)
+            "In use by" => x.users.cmp(y.users)
+            "Origin" => std.text.cmp(x.taint, y.taint)
+            _ => std.text.cmp(x.name, y.name)
+        }
+        turned(o, up).then(std.text.cmp(x.name, y.name))
+    }
+    for x in list { ids.push(x.name.clone()) }
+    let l = a.list("modules")
+    let at = ids.find_index({ x => x == l.chosen })
+    let low = if at is .Some(_) { drawer_height(a, "module", 190.0, room) } else { 0.0 }
+    table(mut v, a, "modules", r.w, room - low, [Col { id: "Name", width: 220.0 }, Col { id: "Size", width: 100.0, right: true }, Col { id: "In use by", width: 380.0 }, Col { id: "Origin", width: 180.0 }], ("Name", true), ids, at, false) { i, c =>
+        let x = list[i]
+        match c {
+            "Name" => .Text(x.name.clone())
+            "Size" => .Num(bytes_text(x.size))
+            "In use by" => .Dim(if x.users == 0 { "—" } else if x.used_by.is_empty() { "${x.users}" } else { x.used_by.clone() })
+            _ => if x.taint.is_empty() { .Dim("Kernel") } else { .Tone(if x.taint.contains("P") { "Proprietary" } else { "Outside the kernel" }, p.warn) }
+        }
+    }
+    let .Some(i) = at else { return }
+    drawer(mut v, a, "module", r.w, low) { mut v =>
+        title(mut v, a, "name", ids[i], 17.0)
+        if a.detail is .Some((of, said)) {
+            if of == ids[i] {
+                match said {
+                    .Ok(text) => facts(mut v, a, "facts", r.w - 12.0, module_facts(text))
+                    .Err(e) => wrapped(mut v, "error", e.message, 14.0, p.dim)
+                }
+                return
+            }
+        }
+        spinner(mut v, a, "reading")
+    }
+}
+
+const MODULE_FACTS: [str; 9] = ["filename", "version", "license", "description", "author", "firmware", "depends", "vermagic", "parm"]
+
+/// The lines of `modinfo` worth showing.
+pub fn module_facts(text: str) -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = []
+    for l in text.lines() {
+        let .Some((k, x)) = cut(l, ":") else { continue }
+        if MODULE_FACTS.any({ n => n == k }) { v.push((k, x.trim())) }
+    }
+    v
+}

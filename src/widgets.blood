@@ -1,0 +1,480 @@
+/// What pages are built from: text, buttons, meters, cards and menus.
+namespace tlig
+
+fn px(pt: f32) -> ui.Sizing { ui.Sizing.fixed(pt) }
+
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+fn ink(mut v: ui.View<Msg>, size: f32, color: ui.Color, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: font(size, face) })
+}
+
+/// Text as wide as it is.
+pub fn label_of(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color, face: u8) {
+    let style = ink(mut v, size, color, face)
+    v.text_box(key, if s.is_empty() { " " } else { s }, .Hug, .Hug, style)
+}
+
+pub fn words(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) { label_of(mut v, key, s, size, color, BODY) }
+pub fn strong(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) { label_of(mut v, key, s, size, color, BOLD) }
+pub fn title(mut v: ui.View<Msg>, a: State, key: str, s: str, size: f32) { label_of(mut v, key, s, size, a.palette.text, HEADING) }
+pub fn num(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) { label_of(mut v, key, s, size, color, MONO) }
+pub fn icon(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) { label_of(mut v, key, s, size, color, SYMBOLS) }
+
+/// Text that takes as many lines as it needs in the width there is.
+pub fn wrapped(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color) {
+    let style = ink(mut v, size, color, BODY)
+    v.text(key, if s.is_empty() { " " } else { s }, style)
+}
+
+/// Draws one line of text on the box being built, in the middle of `at` from top to bottom. What
+/// doesn't fit is cut off with dots.
+pub fn draw_text(mut v: ui.View<Msg>, s: str, at: ui.Rect, size: f32, color: ui.Color, face: u8, align: ui.TextAlign) {
+    if s.is_empty() || at.w < 4.0 { return }
+    let h = std.f32.ceil(size * 1.35)
+    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect { x: at.x, y: at.y + (at.h - h) / 2.0, w: at.w, h }, color, font: ui.Font.aligned(size, face, align) })
+}
+
+pub fn draw_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill, radius })
+}
+
+pub fn draw_frame(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32, width: f32, line: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill, radius, border_w: width, border_color: line })
+}
+
+/// One line in a box of this width, cut off with dots if it doesn't fit.
+pub fn one_line(mut v: ui.View<Msg>, key: str, s: str, w: f32, size: f32, color: ui.Color, face: u8) {
+    let h = std.f32.ceil(size * 1.4)
+    v.stack(key, ui.Box { w: px(w), h: px(h) }) { mut v => draw_text(mut v, s, ui.Rect { x: 0.0, y: 0.0, w, h }, size, color, face, .Left) }
+}
+
+/// A gap in a row or column.
+pub fn gap(mut v: ui.View<Msg>, key: str, size: f32) { v.spacer(key, px(size), px(size)) }
+
+/// Shows `text` beside the pointer while it is over the box that was just built.
+pub fn tip(mut v: ui.View<Msg>, a: State, text: str) {
+    if text.is_empty() { return }
+    let shown = if a.tip is .Some(t) { t.text == text } else { false }
+    let t = text.clone()
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e => match e.kind {
+        .Leave => .Send(.Tip(.None))
+        .Move => if shown { .Pass } else { .Send(.Tip(.Some(Tip { text: t.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }))) }
+        _ => .Pass
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+pub struct Btn {
+    icon: str = "",
+    label: str = "",
+    tip: str = "",
+    /// For a choice that stays: whether it is the one chosen.
+    chosen: Option<bool> = .None,
+    enabled: bool = true,
+    /// Without a frame it is only text until the pointer is over it.
+    bare: bool = false,
+    ink: Option<ui.Color> = .None,
+    fill: Option<ui.Color> = .None,
+    line: Option<ui.Color> = .None,
+    size: f32 = 14.5,
+}
+
+fn press(mut v: ui.View<Msg>, a: State, key: str, b: Btn, msg: Msg) {
+    let p = a.palette
+    let chosen = b.chosen == .Some(true)
+    let bare = b.bare || b.chosen is .Some(_)
+    let rest = if chosen { mix(p.bg, p.accent, 0.38) } else if b.fill is .Some(c) { c } else { mix(p.card, p.text, 0.09) }
+    let color = b.ink ?? p.text
+    let plain = ui.Style {
+        radius: 6.0
+        bg: .Some(if bare && !chosen { ui.Color.clear() } else if b.enabled { rest } else { mix(p.bg, rest, 0.5) })
+        border_w: 1.0
+        border: .Some(if bare { ui.Color.clear() } else { b.line ?? p.line })
+    }
+    let style = v.style(if b.enabled {
+        ui.Style {
+            hover_bg: .Some(if bare && !chosen { mix(p.bg, p.text, 0.1) } else { mix(rest, p.text, 0.08) })
+            pressed_bg: .Some(mix(rest, p.text, 0.16))
+            hover_border: .Some(if bare { ui.Color.clear() } else { p.dim })
+            pressed_border: .Some(p.accent)
+            ..plain
+        }
+    } else { plain })
+    let shown = if b.enabled { color } else { mix(p.bg, color, 0.45) }
+    let side = if b.label.is_empty() { 7.0 } else { 10.0 }
+    v.row(key, ui.Box { w: .Hug, h: px(28.0), gap: 7.0, align: .Center, justify: .Center, pad: ui.Insets.xy(side, 0.0), style }) { mut v =>
+        if !b.icon.is_empty() { icon(mut v, "icon", b.icon, b.size + 1.0, shown) }
+        if !b.label.is_empty() { words(mut v, "label", b.label, b.size, shown) }
+    }
+    if b.enabled { v.on_click(msg.clone()) } else { v.describe(ui.DISABLED, "") }
+    if chosen { v.describe(ui.SELECTED, "") }
+    v.describe_label(if b.label.is_empty() { b.tip } else { b.label })
+    tip(mut v, a, b.tip)
+}
+
+/// A button with a word on it.
+pub fn button(mut v: ui.View<Msg>, a: State, label: str, msg: Msg) { press(mut v, a, label, Btn { label: a.t(label) }, msg) }
+pub fn button_if(mut v: ui.View<Msg>, a: State, label: str, enabled: bool, msg: Msg) { press(mut v, a, label, Btn { label: a.t(label), enabled }, msg) }
+/// A button with an icon and a word.
+pub fn button_with(mut v: ui.View<Msg>, a: State, icon: str, label: str, msg: Msg) {
+    press(mut v, a, label, Btn { icon: icon.clone(), label: a.t(label) }, msg)
+}
+/// A button with an icon; `tip` says what it does.
+pub fn icon_button(mut v: ui.View<Msg>, a: State, icon: str, tip: str, msg: Msg) {
+    press(mut v, a, tip, Btn { icon: icon.clone(), tip: tip.clone(), size: 15.0 }, msg)
+}
+
+/// One of several choices beside each other.
+pub fn choice(mut v: ui.View<Msg>, a: State, label: str, shown: str, on: bool, msg: Msg) {
+    press(mut v, a, label, Btn { label: shown.clone(), chosen: .Some(on) }, msg)
+}
+
+/// The views of a page beside each other.
+pub fn views(mut v: ui.View<Msg>, a: State, list: str, names: [str], now: str) {
+    for n in names { choice(mut v, a, n, a.t(n), n == now, .View { list: list.clone(), view: n.clone() }) }
+}
+
+/// A box to tick, with its label.
+pub fn check(mut v: ui.View<Msg>, a: State, key: str, label: str, on: bool, enabled: bool, msg: Msg) {
+    let p = a.palette
+    let style = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(mix(p.bg, p.text, 0.08)), border_w: 1.5, border: .Some(ui.Color.clear()), pressed_border: .Some(p.accent) })
+    v.row(key, ui.Box { w: .Hug, h: px(28.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style }) { mut v =>
+        icon(mut v, "box", if on { I_CHECK_SQUARE } else { I_SQUARE }, 19.0, if !enabled { mix(p.bg, p.dim, 0.5) } else if on { p.accent } else { p.dim })
+        if !label.is_empty() { words(mut v, "label", label, 14.5, if enabled { p.text } else { mix(p.bg, p.text, 0.45) }) }
+    }
+    if enabled { v.on_click(msg.clone()) }
+    v.describe_switch(on)
+    v.describe_label(if label.is_empty() { a.t(key) } else { label })
+}
+
+/// One of a few round choices.
+pub fn radio(mut v: ui.View<Msg>, a: State, label: str, on: bool, msg: Msg) {
+    let p = a.palette
+    let style = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(mix(p.bg, p.text, 0.08)), border_w: 1.5, border: .Some(ui.Color.clear()), pressed_border: .Some(p.accent) })
+    v.row(label, ui.Box { w: .Hug, h: px(28.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style }) { mut v =>
+        icon(mut v, "dot", if on { I_RADIO_BUTTON } else { I_CIRCLE }, 18.0, if on { p.accent } else { p.dim })
+        words(mut v, "label", label, 14.5, p.text)
+    }
+    v.on_click(msg.clone())
+    v.describe_radio(on)
+    v.describe_label(label)
+}
+
+/// Opens a menu under the box that was just built.
+fn opens(mut v: ui.View<Msg>, menu: Menu) {
+    let m = menu.clone()
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Key)) { move e =>
+        let open = Msg.Menu(Menu { x: e.rect.x, y: e.rect.y + e.rect.h + 3.0, w: std.f32.max(m.w, e.rect.w), items: m.items.clone(), saturation: m.saturation })
+        match e.kind {
+            .Down { .. } => .Send(open)
+            .Key { key, .. } => if key is .Enter | .Space { .Send(open) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// A button that opens a menu.
+pub fn menu_button(mut v: ui.View<Msg>, a: State, key: str, sign: str, label: str, menu: Menu) {
+    let p = a.palette
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(mix(p.card, p.text, 0.09)), hover_bg: .Some(mix(p.card, p.text, 0.16)), border_w: 1.0, border: .Some(p.line), hover_border: .Some(p.dim), pressed_border: .Some(p.accent) })
+    v.row(key, ui.Box { w: .Hug, h: px(28.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(if label.is_empty() { 7.0 } else { 10.0 }, 0.0), style }) { mut v =>
+        icon(mut v, "icon", sign, 16.0, p.text)
+        if !label.is_empty() { words(mut v, "label", label, 14.5, p.text) }
+    }
+    opens(mut v, menu)
+    v.describe_label(key)
+}
+
+/// What is chosen, and a menu with the other choices.
+pub fn combo(mut v: ui.View<Msg>, a: State, key: str, w: f32, shown: str, items: Vec<MenuItem>) {
+    let p = a.palette
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(mix(p.card, p.text, 0.09)), hover_bg: .Some(mix(p.card, p.text, 0.16)), border_w: 1.0, border: .Some(p.line), hover_border: .Some(p.dim), pressed_border: .Some(p.accent) })
+    v.stack(key, ui.Box { w: px(w), h: px(28.0), style }) { mut v =>
+        draw_text(mut v, shown, ui.Rect { x: 10.0, y: 0.0, w: w - 34.0, h: 28.0 }, 14.5, p.text, BODY, .Left)
+        draw_text(mut v, I_CARET_DOWN, ui.Rect { x: w - 24.0, y: 0.0, w: 16.0, h: 28.0 }, 12.0, p.dim, SYMBOLS, .Left)
+    }
+    opens(mut v, Menu { x: 0.0, y: 0.0, w, items: items.clone() })
+    v.describe_label("${a.t(key)}: $shown")
+}
+
+pub fn option_of(label: str, on: bool, does: Msg) -> MenuItem { MenuItem { label: label.clone(), mark: .Radio(on), does: [does.clone()] } }
+pub fn item(label: str, does: Msg) -> MenuItem { MenuItem { label: label.clone(), does: [does.clone()] } }
+
+/// A field to type in.
+pub fn typing(mut v: ui.View<Msg>, a: State, key: str, label: str, value: str, w: f32, send: (move str) -> Msg) {
+    let p = a.palette
+    let deep = mix(p.bg, if p.dark { rgb(0) } else { rgb(0xffffff) }, 0.4)
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(deep), border_w: 1.0, border: .Some(p.line), hover_border: .Some(p.dim), pressed_border: .Some(p.accent), color: .Some(if value.is_empty() { mix(deep, p.dim, 0.75) } else { p.text }), caret_ink: .Some(p.accent), pad: ui.Insets.xy(8.0, 0.0), font: font(14.5, BODY) })
+    v.stack("$key-box", ui.Box { w: px(w), h: px(28.0) }) { mut v =>
+        v.field(key, label, value, ui.FieldSpec { w: px(w), h: px(28.0), font: .Some(font(14.5, BODY)), style }, { move s => send(move s) })
+    }
+}
+
+/// The search field of a list.
+pub fn search(mut v: ui.View<Msg>, a: State, list: str, hint: str) {
+    let name = list.clone()
+    let value = a.list(list).filter
+    typing(mut v, a, "search", a.t(hint), value, 220.0, { move text => .Filter { list: name.clone(), text: move text } })
+    if !value.is_empty() { icon_button(mut v, a, I_X, "Clear", .Filter { list: list.clone(), text: "" }) }
+}
+
+pub fn matches(q: str, hay: [str]) -> bool {
+    let want = q.trim().lower()
+    want.is_empty() || hay.any({ h => h.lower().contains(want) })
+}
+
+/// A handle to pull from left to right, for a number from 0 to 10.
+pub fn slider(mut v: ui.View<Msg>, a: State, key: str, value: u8) {
+    let p = a.palette
+    let w = 130.0f32
+    let s = a.settings.clone()
+    let moving = if a.drag is .Some(d) { d.what == "saturation" } else { false }
+    v.row(key, ui.Box { w: .Hug, h: px(28.0), gap: 10.0, align: .Center }) { mut v =>
+        v.stack("track", ui.Box { w: px(w + 16.0), h: px(28.0) }) { mut v =>
+            let at = value.to_f32() / 10.0 * w
+            draw_box(mut v, 8.0, 12.0, w, 4.0, mix(p.card, p.text, 0.16), 2.0)
+            draw_box(mut v, 8.0, 12.0, at, 4.0, p.accent, 2.0)
+            draw_box(mut v, at, 6.0, 16.0, 16.0, p.text, 8.0)
+        }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Key)) { move e =>
+            let to = std.f32.round(std.f32.clamp((e.x - 8.0) / w * 10.0, 0.0, 10.0)).to_u8()
+            let set = Msg.Settings(Settings { saturation: to, ..s.clone() })
+            match e.kind {
+                .Down { .. } => .Send(.Both([.Dragging(.Some(Drag { what: "saturation", from: 0.0, start: 0.0 })), set]))
+                .Move => if moving && to != s.saturation { .Send(set) } else { .Pass }
+                .Up { .. } => .Send(.Dragging(.None))
+                .Cancel => .Send(.Dragging(.None))
+                .Key { key, .. } => if key is .Left && s.saturation > 0 {
+                    .Send(.Settings(Settings { saturation: s.saturation - 1, ..s.clone() }))
+                } else if key is .Right && s.saturation < 10 {
+                    .Send(.Settings(Settings { saturation: s.saturation + 1, ..s.clone() }))
+                } else { .Pass }
+                _ => .Pass
+            }
+        }
+        v.describe_label(a.t(key))
+        num(mut v, "value", "$value", 13.0, p.text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+fn card_style(mut v: ui.View<Msg>, fill: ui.Color, line: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { radius: 10.0, bg: .Some(fill), border_w: 1.0, border: .Some(line) })
+}
+
+/// A frame around things that belong together. `w` includes the room of 13 at each side.
+pub fn card(mut v: ui.View<Msg>, a: State, key: str, w: f32, body: (mut ui.View<Msg>) -> ()) {
+    let style = card_style(mut v, a.palette.card, a.palette.line)
+    v.col(key, ui.Box { w: px(w), gap: 6.0, pad: ui.Insets.all(13.0), style }) { mut v => body(mut v) }
+}
+
+/// A card with a touch of color.
+pub fn tinted(mut v: ui.View<Msg>, a: State, key: str, w: f32, c: ui.Color, body: (mut ui.View<Msg>) -> ()) {
+    let style = card_style(mut v, mix(a.palette.card, c, 0.07), mix(a.palette.line, c, 0.4))
+    v.col(key, ui.Box { w: px(w), gap: 4.0, pad: ui.Insets.all(13.0), style }) { mut v => body(mut v) }
+}
+
+/// Things beside each other.
+pub fn beside(mut v: ui.View<Msg>, key: str, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v => body(mut v) }
+}
+
+/// Two groups of things beside each other, or below each other where it is `narrow`.
+pub fn beside_or_below(mut v: ui.View<Msg>, key: str, narrow: bool, first: (mut ui.View<Msg>) -> (), second: (mut ui.View<Msg>) -> ()) {
+    beside(mut v, key) { mut v =>
+        first(mut v)
+        if !narrow { second(mut v) }
+    }
+    if narrow { beside(mut v, "$key-more") { mut v => second(mut v) } }
+}
+
+/// How high a line of buttons is, with the gap below it.
+pub const LINE_H: f32 = 34.0
+
+/// Room for a page that may be longer than the window.
+pub fn scrolling(mut v: ui.View<Msg>, key: str, gap: f32, body: (mut ui.View<Msg>) -> ()) {
+    v.scroll(key, ui.Box { h: .Fill, gap }) { mut v => body(mut v) }
+}
+
+pub fn separator(mut v: ui.View<Msg>, a: State, key: str) {
+    let style = v.style(ui.Style { bg: .Some(a.palette.line) })
+    v.rect(key, ui.Box { h: px(1.0), style })
+}
+
+/// A colored dot with text, so meaning never depends on color alone.
+pub fn badge(mut v: ui.View<Msg>, key: str, label: str, c: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let dot = v.style(ui.Style { corners: .Circle, bg: .Some(c) })
+        v.rect("dot", ui.Box { w: px(8.0), h: px(8.0), style: dot })
+        words(mut v, "label", label, 13.5, c)
+    }
+}
+
+pub fn notice(mut v: ui.View<Msg>, a: State, key: str, c: ui.Color, body: str) {
+    let p = a.palette
+    let style = v.style(ui.Style { radius: 8.0, bg: .Some(mix(p.card, c, 0.1)), border_w: 1.0, border: .Some(mix(p.line, c, 0.5)) })
+    v.col(key, ui.Box { pad: ui.Insets.all(11.0), style }) { mut v => wrapped(mut v, "text", body, 14.0, p.text) }
+}
+
+/// Something is being read.
+pub fn waiting(mut v: ui.View<Msg>, a: State, key: str, label: str) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        spinner(mut v, a, "spinner")
+        if !label.is_empty() { words(mut v, "label", label, 14.0, a.palette.dim) }
+    }
+}
+
+pub fn spinner(mut v: ui.View<Msg>, a: State, key: str) {
+    let c = a.palette.accent
+    v.canvas(key, ui.Size { w: 18.0, h: 18.0 }) { mut g, t =>
+        let turn = (t.ns % 1000000000).to_f32() / 1000000000.0 * 6.2831855
+        g.arc(ui.canvas.Pt.new(9.0, 9.0), 7.0, turn, turn + 4.4, ui.canvas.StrokeStyle { width: 2.0, ink: c, caps: ui.CAP_ROUND })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Meters
+// ---------------------------------------------------------------------------
+
+fn segment_color(p: Palette, c: ui.Color, part: f32, heat: bool) -> ui.Color {
+    if heat && part > 0.9 { p.bad } else if heat && part > 0.75 { mix(c, p.warn, 0.8) } else { c }
+}
+
+/// A row or column of `n` segments, lit up to `v` of them.
+fn segments(mut v: ui.View<Msg>, a: State, c: ui.Color, w: f32, h: f32, n: u64, up: bool, heat: bool, value: Option<f32>) {
+    let p = a.palette
+    let lit = std.f32.clamp(value ?? 0.0, 0.0, 100.0) / 100.0 * n.to_f32()
+    let step = ((if up { h } else { w }) + 3.0) / n.to_f32()
+    for pass in 0u64..2 {
+        for i in 0..n {
+            let on = std.f32.clamp(lit - i.to_f32(), 0.0, 1.0)
+            let at = i.to_f32() * step
+            let (x, y, sw, sh) = if up { (0.0f32, h - at - step + 3.0, w, step - 3.0) } else { (at, 0.0f32, step - 3.0, h) }
+            let color = segment_color(p, c, (i + 1).to_f32() / n.to_f32(), heat)
+            if pass == 0 {
+                if p.glow && on > 0.0 { draw_box(mut v, x - 2.5, y - 2.5, sw + 5.0, sh + 5.0, mix(p.card, color, 0.16 * on), 3.0) }
+                continue
+            }
+            draw_box(mut v, x, y, sw, sh, mix(mix(p.bg, color, 0.16), color, if on > 0.0 { 0.25 + 0.75 * on } else { 0.0 }), 1.0)
+            // A brighter core makes it look lit rather than painted.
+            if p.glow && on > 0.0 { draw_box(mut v, x + sw * 0.2, y + sh * 0.3, sw * 0.6, sh * 0.4, mix(color, rgb(0xffffff), 0.35 * on), 1.0) }
+        }
+    }
+}
+
+fn clamp_u(v: f32, low: u64, high: u64) -> u64 { std.num.min(std.num.max(std.f32.max(v, 0.0).to_u64(), low), high) }
+
+/// Horizontal meter. Without a value it stays dark.
+pub fn meter(mut v: ui.View<Msg>, a: State, key: str, pct: Option<f32>, shown: str, c: ui.Color, w: f32, h: f32, heat: bool) {
+    v.stack(key, ui.Box { w: px(w), h: px(h) }) { mut v => segments(mut v, a, c, w, h, clamp_u(w / 13.0, 8, 60), false, heat, pct) }
+    v.describe_range(std.f32.clamp(pct ?? 0.0, 0.0, 100.0), 0.0, 100.0)
+    v.describe_label("$key: $shown")
+}
+
+/// Vertical meter, filling from the bottom.
+pub fn column(mut v: ui.View<Msg>, a: State, key: str, pct: Option<f32>, shown: str, c: ui.Color, w: f32, h: f32, heat: bool) {
+    v.stack(key, ui.Box { w: px(w), h: px(h) }) { mut v => segments(mut v, a, c, w, h, clamp_u(h / 10.0, 6, 40), true, heat, pct) }
+    v.describe_range(std.f32.clamp(pct ?? 0.0, 0.0, 100.0), 0.0, 100.0)
+    v.describe_label("$key: $shown")
+}
+
+/// A thin bar of which `part` (0 to 1) is filled.
+pub fn thin_bar(mut v: ui.View<Msg>, a: State, key: str, part: f32, c: ui.Color, w: f32, h: f32) {
+    v.stack(key, ui.Box { w: px(w), h: px(h) }) { mut v =>
+        draw_box(mut v, 0.0, 0.0, w, h, mix(a.palette.bg, c, 0.16), h / 2.0)
+        draw_box(mut v, 0.0, 0.0, w * std.f32.clamp(part, 0.0, 1.0), h, c, h / 2.0)
+    }
+}
+
+pub struct DialStyle { start: f32 = 135.0, sweep: f32 = 270.0, ticks: u32 = 6, arc: f32 = 4.0, needle: bool = true }
+
+fn DialStyle.angle(st: DialStyle, f: f32) -> f32 { (st.start + st.sweep * f) * 0.017453292 }
+
+pub fn dial(mut v: ui.View<Msg>, a: State, key: str, pct: Option<f32>, c: ui.Color, size: f32, st: DialStyle) {
+    let p = a.palette
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut g =>
+        let o = ui.canvas.Pt.new(size / 2.0, size / 2.0)
+        let r = size / 2.0 - 4.0
+        g.arc(o, r, st.angle(0.0), st.angle(1.0), ui.canvas.StrokeStyle { width: std.f32.max(st.arc, 1.0), ink: mix(p.card.with_alpha(1.0), c, 0.22) })
+        for i in 0..st.ticks {
+            let t = st.angle(i.to_f32() / std.num.max(st.ticks - 1, 1).to_f32())
+            let (x, y) = (std.f32.cos(t), std.f32.sin(t))
+            g.line(ui.canvas.Pt.new(o.x + x * r * 0.86, o.y + y * r * 0.86), ui.canvas.Pt.new(o.x + x * r * 0.74, o.y + y * r * 0.74), ui.canvas.StrokeStyle { width: 1.0, ink: p.dim })
+        }
+        if pct is .Some(value) {
+            let f = std.f32.clamp(value / 100.0, 0.0, 1.0)
+            if f > 0.002 {
+                if p.glow { g.arc(o, r, st.angle(0.0), st.angle(f), ui.canvas.StrokeStyle { width: st.arc + 5.0, ink: c.with_alpha(0.1) }) }
+                g.arc(o, r, st.angle(0.0), st.angle(f), ui.canvas.StrokeStyle { width: std.f32.max(st.arc, 1.0), ink: c })
+            }
+            if st.needle {
+                let t = st.angle(f)
+                let (x, y) = (std.f32.cos(t), std.f32.sin(t))
+                g.line(ui.canvas.Pt.new(o.x - x * r * 0.12, o.y - y * r * 0.12), ui.canvas.Pt.new(o.x + x * r * 0.68, o.y + y * r * 0.68), ui.canvas.StrokeStyle { width: 2.0, ink: p.text, caps: ui.CAP_ROUND })
+                g.line(o, ui.canvas.Pt.new(o.x + 0.01, o.y), ui.canvas.StrokeStyle { width: std.f32.max(size * 0.09, 4.0), ink: p.text, caps: ui.CAP_ROUND })
+            }
+        }
+    }
+}
+
+/// Label above value, in as many columns as fit.
+pub fn stats(mut v: ui.View<Msg>, a: State, key: str, w: f32, rows: Vec<(str, str)>) {
+    let n = clamp_u(w / 165.0, 1, 6)
+    let cw = w / n.to_f32()
+    let lines = (rows.len() + n - 1) / n
+    let h = 44.0f32
+    v.stack(key, ui.Box { w: px(w), h: px(lines.to_f32() * h) }) { mut v =>
+        for i in 0..rows.len() {
+            let (name, value) = rows[i].clone()
+            let (x, y) = ((i % n).to_f32() * cw, (i / n).to_f32() * h)
+            draw_text(mut v, name, ui.Rect { x, y, w: cw - 10.0, h: 18.0 }, 12.5, a.palette.dim, BODY, .Left)
+            draw_text(mut v, value, ui.Rect { x, y: y + 18.0, w: cw - 10.0, h: 21.0 }, 15.0, a.palette.text, BOLD, .Left)
+        }
+    }
+}
+
+/// "Label  value" lines.
+pub fn facts(mut v: ui.View<Msg>, a: State, key: str, w: f32, rows: Vec<(str, str)>) {
+    let names = std.f32.min(std.f32.max(w * 0.34, 120.0), 190.0)
+    v.col(key, ui.Box { w: px(w), gap: 13.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { gap: 14.0 }) { mut v =>
+                v.col("name", ui.Box { w: px(names) }) { mut v => wrapped(mut v, "text", rows[i].0, 13.5, a.palette.dim) }
+                v.col("value", ui.Box { w: px(w - names - 14.0) }) { mut v => wrapped(mut v, "text", rows[i].1, 14.0, a.palette.text) }
+            }
+        }
+    }
+}
+
+/// A picture of an app, or a stand-in.
+pub fn app_icon(mut v: ui.View<Msg>, a: State, key: str, image: Option<ui.ImageId>) {
+    if image is .Some(i) { v.image(key, ui.Size { w: 18.0, h: 18.0 }, i) } else { icon(mut v, key, I_APP_WINDOW, 16.0, mix(a.palette.bg, a.palette.dim, 0.6)) }
+}
+
+/// The pieces of `s` that fit in `w`, for a row that must not run out of the window.
+pub fn fits(mut v: ui.View<Msg>, s: str, size: f32, face: u8, w: f32) -> bool { v.measure_text(s, font(size, face)) <= w }
+
+/// A line that explains a color in a graph.
+pub fn legend(mut v: ui.View<Msg>, a: State, key: str, c: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(c), radius: 1.0 })
+        v.rect("line", ui.Box { w: px(14.0), h: px(2.5), style: line })
+        words(mut v, "label", a.t(key), 13.0, a.palette.dim)
+    }
+}
+
+/// A heading that opens and closes what is under it.
+pub fn fold(mut v: ui.View<Msg>, a: State, key: str, label: str) -> bool {
+    let open = a.unfolded.contains(key.clone())
+    press(mut v, a, key, Btn { icon: if open { I_CARET_DOWN } else { I_CARET_RIGHT }, label: label.clone(), bare: true, size: 14.0 }, .Fold(key.clone()))
+    open
+}
